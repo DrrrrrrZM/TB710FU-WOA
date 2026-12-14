@@ -1,0 +1,138 @@
+; tb710audio.inf - Lenovo TB710FU (SM8650) AudioReach PortCls driver.
+; The board's ACPI has no audio device, so the driver is a root-enumerated device
+; (Root\TB710Audio), the same pattern the S23 donor used with ROOT\S23AUDIO.
+[Version]
+Signature   = "$Windows NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %MfgName%
+DriverVer   = 12/09/2026,1.1.1.0
+CatalogFile = tb710audio.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+tb710audio.sys = 1,,
+
+[DestinationDirs]
+Tb710Audio.CopyList = 13
+
+[Manufacturer]
+%MfgName% = Tb710Audio, NTarm64
+
+[Tb710Audio.NTarm64]
+%Tb710Audio.DeviceDesc% = Tb710Audio_Inst, Root\TB710Audio
+
+[Tb710Audio_Inst.NT]
+Include   = ks.inf,wdmaudio.inf
+Needs     = KS.Registration,WDMAUDIO.Registration
+CopyFiles = Tb710Audio.CopyList
+AddReg    = Tb710Audio.AddReg
+
+[Tb710Audio.CopyList]
+tb710audio.sys
+
+[Tb710Audio.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,redbook"
+HKR,,Driver,,tb710audio.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%Tb710Audio.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%Tb710Audio.DeviceDesc%
+
+[Tb710Audio_Inst.NT.HW]
+AddReg = Tb710Audio.Security.AddReg
+
+[Tb710Audio.Security.AddReg]
+HKR,,DeviceType,0x10001,0x0000001D
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)"
+
+[Tb710Audio_Inst.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveSpeaker%, Tb710Audio.I.WaveSpeaker
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveSpeaker%, Tb710Audio.I.WaveSpeaker
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveSpeaker%, Tb710Audio.I.WaveSpeaker
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopoSpeaker%, Tb710Audio.I.TopoSpeaker
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopoSpeaker%, Tb710Audio.I.TopoSpeaker
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveMic%,     Tb710Audio.I.WaveMic
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveMic%,     Tb710Audio.I.WaveMic
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveMic%,     Tb710Audio.I.WaveMic
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopoMic%,     Tb710Audio.I.TopoMic
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopoMic%,     Tb710Audio.I.TopoMic
+
+[Tb710Audio.I.WaveSpeaker]
+AddReg = Tb710Audio.I.WaveSpeaker.AddReg
+
+[Tb710Audio.I.WaveSpeaker.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Tb710Audio.WaveSpeaker.FriendlyName%
+
+[Tb710Audio.I.TopoSpeaker]
+AddReg = Tb710Audio.I.TopoSpeaker.AddReg
+
+[Tb710Audio.I.TopoSpeaker.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Tb710Audio.TopoSpeaker.FriendlyName%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x00000001
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x00000001
+; 48 kHz / 32-bit / 2 ch PCM (WAVEFORMATEXTENSIBLE; 384000 B/s, block align 8)
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,0x00000001,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,DC,05,00,08,00,20,00,16,00,20,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+[Tb710Audio.I.WaveMic]
+AddReg = Tb710Audio.I.WaveMic.AddReg
+
+[Tb710Audio.I.WaveMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Tb710Audio.WaveMic.FriendlyName%
+
+[Tb710Audio.I.TopoMic]
+AddReg = Tb710Audio.I.TopoMic.AddReg
+
+[Tb710Audio.I.TopoMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Tb710Audio.TopoMic.FriendlyName%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x00000004
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x00000001
+; 48 kHz / 16-bit / 2 ch PCM (WAVEFORMATEXTENSIBLE; 192000 B/s, block align 4)
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,0x00000001,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+[Tb710Audio_Inst.NT.Services]
+AddService = tb710audio, 0x00000002, Tb710Audio_Service_Inst
+
+[Tb710Audio_Service_Inst]
+DisplayName   = %Tb710Audio.SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\tb710audio.sys
+
+[Strings]
+MfgName                           = "Lenovo TB710FU WoA"
+DiskName                          = "TB710FU Native Audio Driver Disk"
+Tb710Audio.DeviceDesc             = "TB710FU Speakers"
+Tb710Audio.SvcDesc                = "Lenovo TB710FU AudioReach PortCls Driver"
+Tb710Audio.WaveSpeaker.FriendlyName = "TB710FU Speakers Wave"
+Tb710Audio.TopoSpeaker.FriendlyName = "TB710FU Speakers"
+Tb710Audio.WaveMic.FriendlyName     = "TB710FU Microphone Wave"
+Tb710Audio.TopoMic.FriendlyName     = "TB710FU Microphone"
+
+KSNAME_WaveSpeaker                = "WaveSpeaker"
+KSNAME_TopoSpeaker                = "TopoSpeaker"
+KSNAME_WaveMic                    = "WaveMic"
+KSNAME_TopoMic                    = "TopoMic"
+Proxy.CLSID                       = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO                  = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER                 = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE                = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME               = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY               = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSNODETYPE_ANY                    = "{00000000-0000-0000-0000-000000000000}"
+
+PKEY_AudioEndpoint_FormFactor                = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},0"
+PKEY_AudioEndpoint_Association               = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+PKEY_AudioEngine_OEMFormat                   = "{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3"

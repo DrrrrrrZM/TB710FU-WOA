@@ -1,0 +1,46 @@
+; tb710touch.inf - Lenovo Xiaoxin Pad Pro GT (TB710FU) Novatek NT36532 Touch Screen HID Minidriver
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider=%ProviderString%
+CatalogFile=tb710touch.cat
+DriverVer=12/13/2026,1.0.0.5
+
+[DestinationDirs]
+Tb710Touch.Files = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+tb710touch.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTarm64
+
+[Standard.NTarm64]
+%DeviceName% = Tb710Touch_Install, ACPI\NVT36532
+
+[Tb710Touch_Install.NT]
+CopyFiles = Tb710Touch.Files
+
+[Tb710Touch.Files]
+tb710touch.sys
+
+[Tb710Touch_Install.NT.Services]
+AddService = tb710touch, 0x00000002, Tb710Touch_Service
+
+[Tb710Touch_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\tb710touch.sys
+
+[Strings]
+ProviderString   = "TB710FU-WOA"
+ManufacturerName = "Lenovo TB710FU"
+DiskName         = "TB710FU Novatek NT36532 Touch Driver Disk"
+DeviceName       = "Novatek NT36532 Multi-Touch Screen (TB710FU)"
+ServiceName      = "TB710FU Novatek NT36532 Touch Screen Driver"

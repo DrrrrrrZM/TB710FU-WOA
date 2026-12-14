@@ -1,0 +1,45 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %MfgName%
+CatalogFile = tb710sensors.cat
+DriverVer   = 12/13/2026,2.0.0.11
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+tb710sensors.sys = 1,,
+
+[Manufacturer]
+%MfgName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = TbSensors_Install, ROOT\TB710SENSORS
+
+[TbSensors_Install.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+tb710sensors.sys
+
+[TbSensors_Install.NT.Services]
+AddService = tb710sensors, 0x00000002, TbSensors_Service_Inst
+
+[TbSensors_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\tb710sensors.sys
+
+[Strings]
+MfgName     = "TB710FU WoA"
+DiskName    = "TB710FU Sensors Installation Disk"
+DeviceDesc  = "Lenovo TB710FU Sensors (Accel + Gyro + Hall)"
+ServiceDesc = "Lenovo TB710FU WDM HID Sensors Minidriver"

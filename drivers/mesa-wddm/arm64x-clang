@@ -1,0 +1,8 @@
+#!/bin/sh
+export PATH="/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin:$PATH"
+for a in "$@"; do
+  case "$a" in
+    -E|-M|-MM|-dM|--version|-v|-print-*) exec "/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/aarch64-w64-mingw32-clang" "$@" ;;
+  esac
+done
+exec "/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/aarch64-w64-mingw32-clang" -marm64x "$@"

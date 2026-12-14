@@ -1,0 +1,63 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = QcomIris.cat
+DriverVer   = 12/13/2026,2.6.4.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir     = 13
+QcomIris_Mft64     = 11
+QcomIris_Mft32     = 16425
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+QcomIris.sys           = 1
+WinQcomIrisMft.dll     = 1
+WinQcomIrisMft_x86.dll = 1
+
+[Manufacturer]
+%Mfg% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DevDesc% = QcomIris_Inst, ROOT\QCOMIRIS
+%DevDesc% = QcomIris_Inst, ACPI\TB710VPU
+%DevDesc% = QcomIris_Inst, ACPI\SHNG0008
+
+[QcomIris_Inst.NTARM64]
+CopyFiles = QcomIris_Copy, QcomIris_Mft64, QcomIris_Mft32
+
+[QcomIris_Copy]
+QcomIris.sys
+
+[QcomIris_Mft64]
+WinQcomIrisMft.dll
+
+[QcomIris_Mft32]
+WinQcomIrisMft_x86.dll
+
+[QcomIris_Inst.NTARM64.HW]
+AddReg = QcomIris_Acl
+
+[QcomIris_Acl]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)"
+
+[QcomIris_Inst.NTARM64.Services]
+AddService = QcomIris, 0x00000002, QcomIris_Svc
+
+[QcomIris_Svc]
+DisplayName   = %SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\QcomIris.sys
+
+[Strings]
+Mfg      = "TB710FU WoA / Qualcomm"
+DiskName = "QcomIris SM8650 Installation Disk"
+DevDesc  = "Qualcomm SM8650 Iris v3.3 Hardware Video Decoder & Encoder"
+SvcDesc  = "Qualcomm SM8650 Iris v3.3 Video Codec Service"

@@ -1,0 +1,6 @@
+LIBRARY hidclass.sys
+EXPORTS
+    DllInitialize
+    DllUnload
+    HidNotifyPresence
+    HidRegisterMinidriver

@@ -1,0 +1,190 @@
+--- a/src/freedreno/drm/wddm/topazgpu_escape.h	2026-12-07 08:10:41.647527844 +0800
++++ b/src/freedreno/drm/wddm/topazgpu_escape.h	2026-12-13 18:14:37.859352577 +0800
+@@ -32,6 +32,17 @@
+ #define TOPAZGPU_NR_MUNMAP      0x1002          /* struct topazgpu_mmap */
+ #define TOPAZGPU_NR_GEM_BY_IOVA 0x1003          /* struct topazgpu_gem_by_iova */
+ 
++#define A740_TRACK_MAGIC        0x52543741u     /* 'A7TR' */
++#define A740_TRACK_MAX_SPAN_MS  1000u           /* Safety cap well below 2s WDDM TDR */
++#define A740_TRACK_F_DRAIN_ALL  0x1u
++
++struct topazgpu_track_render {
++   unsigned magic;
++   unsigned hw_fence;
++   unsigned max_span_ms;
++   unsigned flags;
++};
++
+ struct topazgpu_version {
+    int major, minor, patch;
+    char name[16];                               /* "msm" */
+--- a/src/freedreno/drm/wddm/fd_wddm.c	2026-12-07 08:10:41.647374818 +0800
++++ b/src/freedreno/drm/wddm/fd_wddm.c	2026-12-13 18:48:30.475467697 +0800
+@@ -110,8 +110,120 @@
+    PFND3DKMT_QUERYRESOURCEINFO pfnQueryResourceInfo;
+    PFND3DKMT_OPENRESOURCE pfnOpenResource;
+    PFND3DKMT_DESTROYALLOCATION pfnDestroyAllocation;
++   /* Per-device WDDM context for native VidSch GPU engine utilization tracking */
++   SRWLOCK trackLock;
++   D3DKMT_HANDLE hTrackCtx;
++   void *trackCmdBuf;
++   UINT trackCmdBufSize;
++   unsigned lastTrackedFence;
++   unsigned char trackInitDone;
++   unsigned char trackIsVirtual;
++   PFND3DKMT_CREATECONTEXTVIRTUAL pfnCreateContextVirtual;
++   PFND3DKMT_SUBMITCOMMAND pfnSubmitCommand;
++   PFND3DKMT_CREATECONTEXT pfnCreateContext;
++   PFND3DKMT_DESTROYCONTEXT pfnDestroyContext;
++   PFND3DKMT_RENDER pfnRender;
+ };
+ 
++static __attribute__((noinline)) void
++fd_wddm_kmt_init_legacy_ctx_locked(struct fd_wddm_kmt_ctx *k)
++{
++   if (!k->pfnCreateContext || !k->pfnRender)
++      return;
++   D3DKMT_CREATECONTEXT cc;
++   memset(&cc, 0, sizeof(cc));
++   cc.hDevice = k->hDevice;
++   cc.NodeOrdinal = 0; /* A740_NODE_3D ("3D") */
++   cc.EngineAffinity = 1;
++   if (NT_SUCCESS(k->pfnCreateContext(&cc)) && cc.hContext &&
++       cc.pCommandBuffer && cc.CommandBufferSize >= sizeof(struct topazgpu_track_render)) {
++      k->hTrackCtx = cc.hContext;
++      k->trackCmdBuf = cc.pCommandBuffer;
++      k->trackCmdBufSize = cc.CommandBufferSize;
++      k->trackIsVirtual = 0;
++   }
++}
++
++/* Report each real GPU submission's hardware fence to WDDM VidSch so Task Manager
++ * tracks accurate per-process GPU utilization on Adreno 750 without blocking CPU. */
++static __attribute__((noinline)) void
++fd_wddm_kmt_track_submit(struct fd_wddm_kmt_ctx *k, unsigned hw_fence)
++{
++   if (!k || hw_fence == 0u)
++      return;
++
++   AcquireSRWLockExclusive(&k->trackLock);
++   if (k->lastTrackedFence == hw_fence) {
++      ReleaseSRWLockExclusive(&k->trackLock);
++      return;
++   }
++
++   if (!k->trackInitDone) {
++      k->trackInitDone = 1;
++      if (k->pfnCreateContextVirtual && k->pfnSubmitCommand) {
++         D3DKMT_CREATECONTEXTVIRTUAL ccv;
++         memset(&ccv, 0, sizeof(ccv));
++         ccv.hDevice = k->hDevice;
++         ccv.NodeOrdinal = 2; /* A740_NODE_3D_VA ("3D Virtual", zero DMA-buffer overhead) */
++         ccv.EngineAffinity = 1;
++         if (NT_SUCCESS(k->pfnCreateContextVirtual(&ccv)) && ccv.hContext) {
++            k->hTrackCtx = ccv.hContext;
++            k->trackIsVirtual = 1;
++         }
++      }
++      if (!k->hTrackCtx)
++         fd_wddm_kmt_init_legacy_ctx_locked(k);
++   }
++
++   struct topazgpu_track_render tr;
++   tr.magic = A740_TRACK_MAGIC;
++   tr.hw_fence = hw_fence;
++   tr.max_span_ms = A740_TRACK_MAX_SPAN_MS;
++   tr.flags = 0u;
++
++   if (k->hTrackCtx && k->trackIsVirtual && k->pfnSubmitCommand) {
++      D3DKMT_SUBMITCOMMAND sc;
++      memset(&sc, 0, sizeof(sc));
++      sc.Commands = 0;
++      sc.CommandLength = 8; /* Non-zero length required so dxgkrnl dispatches DxgkDdiSubmitCommandVirtual */
++      sc.BroadcastContextCount = 1;
++      sc.BroadcastContext[0] = k->hTrackCtx;
++      sc.pPrivateDriverData = &tr;
++      sc.PrivateDriverDataSize = sizeof(tr);
++      if (NT_SUCCESS(k->pfnSubmitCommand(&sc))) {
++         k->lastTrackedFence = hw_fence;
++         ReleaseSRWLockExclusive(&k->trackLock);
++         return;
++      }
++      /* If OS rejects zero-length virtual submit, cleanly fall back to Node 0 D3DKMTRender. */
++      if (k->pfnDestroyContext) {
++         D3DKMT_DESTROYCONTEXT dc;
++         memset(&dc, 0, sizeof(dc));
++         dc.hContext = k->hTrackCtx;
++         k->pfnDestroyContext(&dc);
++      }
++      k->hTrackCtx = 0;
++      k->trackIsVirtual = 0;
++      fd_wddm_kmt_init_legacy_ctx_locked(k);
++   }
++
++   if (k->hTrackCtx && !k->trackIsVirtual && k->pfnRender &&
++       k->trackCmdBuf && k->trackCmdBufSize >= sizeof(tr)) {
++      memcpy(k->trackCmdBuf, &tr, sizeof(tr));
++      D3DKMT_RENDER rd;
++      memset(&rd, 0, sizeof(rd));
++      rd.hContext = k->hTrackCtx;
++      rd.CommandOffset = 0;
++      rd.CommandLength = sizeof(tr);
++      if (NT_SUCCESS(k->pfnRender(&rd))) {
++         k->trackCmdBuf = rd.pNewCommandBuffer;
++         k->trackCmdBufSize = rd.NewCommandBufferSize;
++         k->lastTrackedFence = hw_fence;
++      }
++   }
++   ReleaseSRWLockExclusive(&k->trackLock);
++}
++
+ static int
+ fd_wddm_kmt_escape(void *ctx, void *data, unsigned size)
+ {
+@@ -134,6 +246,15 @@
+    struct fd_wddm_kmt_ctx *k = (struct fd_wddm_kmt_ctx *)ctx;
+    if (!k)
+       return;
++   AcquireSRWLockExclusive(&k->trackLock);
++   if (k->hTrackCtx && k->pfnDestroyContext) {
++      D3DKMT_DESTROYCONTEXT dc;
++      memset(&dc, 0, sizeof(dc));
++      dc.hContext = k->hTrackCtx;
++      k->pfnDestroyContext(&dc);
++      k->hTrackCtx = 0;
++   }
++   ReleaseSRWLockExclusive(&k->trackLock);
+    if (k->hDevice && k->pfnDestroyDevice) {
+       D3DKMT_DESTROYDEVICE dd;
+       memset(&dd, 0, sizeof(dd));
+@@ -296,6 +417,17 @@
+       (PFND3DKMT_OPENRESOURCE)GetProcAddress(gdi32, "D3DKMTOpenResource");
+    k->pfnDestroyAllocation =
+       (PFND3DKMT_DESTROYALLOCATION)GetProcAddress(gdi32, "D3DKMTDestroyAllocation");
++   InitializeSRWLock(&k->trackLock);
++   k->pfnCreateContextVirtual =
++      (PFND3DKMT_CREATECONTEXTVIRTUAL)GetProcAddress(gdi32, "D3DKMTCreateContextVirtual");
++   k->pfnSubmitCommand =
++      (PFND3DKMT_SUBMITCOMMAND)GetProcAddress(gdi32, "D3DKMTSubmitCommand");
++   k->pfnCreateContext =
++      (PFND3DKMT_CREATECONTEXT)GetProcAddress(gdi32, "D3DKMTCreateContext");
++   k->pfnDestroyContext =
++      (PFND3DKMT_DESTROYCONTEXT)GetProcAddress(gdi32, "D3DKMTDestroyContext");
++   k->pfnRender =
++      (PFND3DKMT_RENDER)GetProcAddress(gdi32, "D3DKMTRender");
+ 
+    int fd = fd_wddm_open_internal(fd_wddm_kmt_escape, k, fd_wddm_kmt_cleanup);
+    if (fd < 0)
+@@ -606,6 +738,12 @@
+                   fds[i].bo_madv_sent[ma->handle] = 0u;
+                ReleaseSRWLockExclusive(&fds[i].bo_meta_lock);
+             }
++         } else if (nr == DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT &&
++                    size >= sizeof(struct drm_msm_gem_submit) &&
++                    fn == fd_wddm_kmt_escape) {
++            const struct drm_msm_gem_submit *sub = (const struct drm_msm_gem_submit *)data;
++            if (sub->nr_cmds > 0u && sub->fence != 0u)
++               fd_wddm_kmt_track_submit((struct fd_wddm_kmt_ctx *)ctx, sub->fence);
+          }
+       }
+    } else {

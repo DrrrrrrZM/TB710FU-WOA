@@ -1,0 +1,38 @@
+#!/bin/sh
+export PATH="/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin:$PATH"
+is_compile=0
+is_ep=0
+out_obj=""
+prev=""
+for a in "$@"; do
+  case "$a" in
+    -E|-M|-MM|-dM|--version|-v|-print-*) exec "/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/aarch64-w64-mingw32-clang++" "$@" ;;
+    -c) is_compile=1 ;;
+    *entrypoints*.cc|*entrypoints*.cpp) is_ep=1 ;;
+  esac
+  if [ "$prev" = "-o" ]; then out_obj="$a"; fi
+  prev="$a"
+done
+if [ "$is_compile" = "1" ] && [ "$is_ep" = "1" ] && [ -n "$out_obj" ]; then
+  tmp_ec_obj="/tmp/arm64ec_ep_$$.obj"
+  alt_hdr="/tmp/arm64ec_ep_alt_$$.h"
+  "/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/arm64ec-w64-mingw32-clang++" "$@" -o "$tmp_ec_obj" || exit $?
+  python3 - "$tmp_ec_obj" "$alt_hdr" "/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/llvm-nm" << 'PYEOF'
+import re, subprocess, sys
+obj, hdr, nm = sys.argv[1], sys.argv[2], sys.argv[3]
+out = subprocess.check_output([nm, "-u", "--format=just-symbols", obj], text=True, errors="ignore")
+syms = sorted({s.strip().lstrip("#") for s in out.splitlines() if re.match(r"^#?_Z\d+tu_", s.strip())})
+assert len(syms) > 100, f"Expected >100 tu_ C++ entrypoint symbols in {obj}, got {len(syms)}"
+with open(hdr, "w", encoding="utf-8") as f:
+    f.write("#if defined(_M_ARM64EC) || defined(__arm64ec__)\n")
+    for i in range(0, len(syms), 32):
+        chunk = " ".join(f"/alternatename:{s}=vk_entrypoint_stub /alternatename:#{s}=#vk_entrypoint_stub" for s in syms[i:i+32])
+        f.write(f'__asm__(".section .drectve,\\"yn\\"\\n.ascii \\" {chunk} \\"\\n");\n')
+    f.write("#endif\n")
+PYEOF
+  "/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/aarch64-w64-mingw32-clang++" -marm64x -include "$alt_hdr" "$@"
+  rc=$?
+  rm -f "$tmp_ec_obj" "$alt_hdr"
+  exit $rc
+fi
+exec "/run/media/asus/Work/PadProGT/work/woa-drivers/mesa-build/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/aarch64-w64-mingw32-clang++" -marm64x "$@"
