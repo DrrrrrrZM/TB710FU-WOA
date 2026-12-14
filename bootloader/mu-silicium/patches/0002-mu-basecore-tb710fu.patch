@@ -1,0 +1,2093 @@
+diff --git a/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c b/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c
+index 5fd28e3f57..e83d5d6510 100644
+--- a/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c
++++ b/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c
+@@ -496,7 +496,10 @@ GicV3IrqInterruptHandler (
+ 
+   InterruptHandlerPtr = GicV3GetHandlerAddress (GicInterrupt);
+   if (InterruptHandlerPtr == NULL) {
+-    DEBUG ((DEBUG_ERROR, "Interrupt 0x%x out of expected range\n", GicInterrupt));
++    // dbg39: DEBUG() removed from IRQ context — this handler runs at IRQ
++    // level and shared the unsynchronized DRAM debug log with the foreground
++    // writer, producing interleaved/truncated fragments (stray characters
++    // observed mid-line in the RAM log). Control flow unchanged.
+     return;
+   }
+ 
+@@ -504,7 +507,7 @@ GicV3IrqInterruptHandler (
+     // Call the registered interrupt handler.
+     (*InterruptHandlerPtr)(GicInterrupt, SystemContext);
+   } else {
+-    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\n", (UINT32)GicInterrupt));
++    // dbg39: DEBUG() removed (same IRQ-context logging hazard as above).
+     GicV3EndOfInterrupt (&gHardwareInterruptV3Protocol, GicInterrupt);
+   }
+ }
+@@ -786,6 +789,47 @@ GicV3DxeInitialize (
+ 
+   mGicRedistributorBase = GicGetCpuRedistributorBase (PcdGet64 (PcdGicRedistributorsBase));
+ 
++  //
++  // [GICDBG] Wake the Redistributor for this CPU.
++  //
++  // GICR_WAKER resets with ProcessorSleep=1 and nothing else in EDK2 clears
++  // it (in a full vendor stack this is done by the earlier firmware GIC
++  // driver). While the sleep request is pending, the redistributor can
++  // complete its quiescent handshake at any time and stop forwarding
++  // interrupts to this PE. Clear ProcessorSleep and wait for ChildrenAsleep
++  // to drop, as Linux/XBL do, before enabling any interrupts.
++  //
++  {
++    UINT32  WakerReg;
++    UINTN   PollCount;
++
++    WakerReg = MmioRead32 (mGicRedistributorBase + ARM_GICR_WAKER);
++    DEBUG ((
++      DEBUG_ERROR,
++      "[GICDBG] GICR_WAKER=0x%x @RD 0x%lx (before wake)\n",
++      WakerReg,
++      (UINT64)mGicRedistributorBase
++      ));
++    if ((WakerReg & ARM_GICR_WAKER_PROCESSOR_SLEEP) != 0) {
++      MmioAnd32 (mGicRedistributorBase + ARM_GICR_WAKER, ~ARM_GICR_WAKER_PROCESSOR_SLEEP);
++
++      for (PollCount = 0; PollCount < 10000; PollCount++) {
++        WakerReg = MmioRead32 (mGicRedistributorBase + ARM_GICR_WAKER);
++        if ((WakerReg & ARM_GICR_WAKER_CHILDREN_ASLEEP) == 0) {
++          break;
++        }
++
++        gBS->Stall (1);
++      }
++
++      if ((WakerReg & ARM_GICR_WAKER_CHILDREN_ASLEEP) != 0) {
++        DEBUG ((DEBUG_ERROR, "[GICDBG] GICR_WAKER wake TIMEOUT: 0x%x\n", WakerReg));
++      } else {
++        DEBUG ((DEBUG_ERROR, "[GICDBG] GICR_WAKER=0x%x after wake\n", WakerReg));
++      }
++    }
++  }
++
+   RegValue = ArmGicV3GetControlSystemRegisterEnable ();
+   if ((RegValue & ICC_SRE_EL2_SRE) == 0) {
+     ArmGicV3SetControlSystemRegisterEnable (RegValue | ICC_SRE_EL2_SRE);
+diff --git a/ArmPkg/Drivers/CpuDxe/CpuDxe.c b/ArmPkg/Drivers/CpuDxe/CpuDxe.c
+index 664cf97370..92d9f44bb0 100644
+--- a/ArmPkg/Drivers/CpuDxe/CpuDxe.c
++++ b/ArmPkg/Drivers/CpuDxe/CpuDxe.c
+@@ -254,6 +254,23 @@ CpuGetTimerValue (
+                                 which is implementation-dependent.
+ 
+ **/
++#define DBG51_IDLE_ADDR   0x980008100ULL
++#define DBG51_IDLE_MAGIC  0x454C4449ULL   // "IDLE"
++
++typedef struct {
++  UINT64  Magic;
++  UINT64  Loops;
++  UINT64  CntvCt;
++  UINT64  Daif;
++  UINT64  CntvCtl;
++  UINT64  CntvCval;
++  UINT64  FirstCntvCt;
++  UINT64  ArmIntState;
++} DBG51_IDLE_SLOT;
++
++STATIC volatile UINT64  mDbg51IdleLoops       = 0;
++STATIC UINT64           mDbg51FirstIdleCntvCt = 0;
++
+ STATIC
+ VOID
+ EFIAPI
+@@ -262,7 +279,45 @@ IdleLoopEventCallback (
+   IN VOID       *Context
+   )
+ {
+-  CpuSleep ();
++  volatile DBG51_IDLE_SLOT  *Slot;
++  UINT64                    CntvCt;
++  UINT64                    Daif;
++  UINT64                    CntvCtl;
++  UINT64                    CntvCval;
++  UINT64                    Line;
++
++  //
++  // On Qualcomm SM8650, executing WFI at EL2 without RPMh/CPUPM power management
++  // collapses the APSS cluster power rail or triggers watchdog into EDL (9008).
++  // Keep the idle loop as a pure busy-poll.
++  //
++  // CpuSleep ();
++
++  mDbg51IdleLoops++;
++  if ((mDbg51IdleLoops == 1) || ((mDbg51IdleLoops & 0xFFFFFULL) == 0)) {
++    __asm__ __volatile__ ("mrs %0, cntvct_el0"   : "=r" (CntvCt));
++    __asm__ __volatile__ ("mrs %0, daif"         : "=r" (Daif));
++    __asm__ __volatile__ ("mrs %0, cntv_ctl_el0" : "=r" (CntvCtl));
++    __asm__ __volatile__ ("mrs %0, cntv_cval_el0": "=r" (CntvCval));
++    if (mDbg51FirstIdleCntvCt == 0) {
++      mDbg51FirstIdleCntvCt = CntvCt;
++    }
++
++    Slot              = (volatile DBG51_IDLE_SLOT *)(UINTN)DBG51_IDLE_ADDR;
++    Slot->Magic       = DBG51_IDLE_MAGIC;
++    Slot->Loops       = mDbg51IdleLoops;
++    Slot->CntvCt      = CntvCt;
++    Slot->Daif        = Daif;
++    Slot->CntvCtl     = CntvCtl;
++    Slot->CntvCval    = CntvCval;
++    Slot->FirstCntvCt = mDbg51FirstIdleCntvCt;
++    Slot->ArmIntState = (UINT64)ArmGetInterruptState ();
++
++    for (Line = DBG51_IDLE_ADDR & ~0x3FULL; Line < (DBG51_IDLE_ADDR + sizeof (DBG51_IDLE_SLOT)); Line += 0x40) {
++      __asm__ __volatile__ ("dc cvac, %0" : : "r" (Line) : "memory");
++    }
++    __asm__ __volatile__ ("dsb sy" : : : "memory");
++  }
+ }
+ 
+ //
+@@ -463,9 +518,13 @@ CpuDxeInitialize (
+   // and that calls EFI_CPU_ARCH_PROTOCOL.SetMemoryAttributes, so this code needs to go
+   // after the protocol is installed
+   //
+-  mIsFlushingGCD = TRUE;
+-  SyncCacheConfig (&mCpu);
+-  mIsFlushingGCD = FALSE;
++  // dbg19: SyncCacheConfig() temporarily skipped. It walks the entire TTBR0 page
++  // tables and pushes every attribute change into GCD via SetMemorySpaceAttributes
++  // (real page-table surgery / block splits) and froze here on tb710fu (dbg18).
++  // MemoryInit at SEC already established the page tables and cache settings, so
++  // skipping this GCD resync is safe for the smoke test.
++  //
++  DEBUG ((DEBUG_ERROR, "SC:skip\n"));
+ 
+   //
+   // Setup a callback for idle events
+diff --git a/ArmPkg/Drivers/TimerDxe/TimerDxe.c b/ArmPkg/Drivers/TimerDxe/TimerDxe.c
+index b7f5ecca56..676715a306 100644
+--- a/ArmPkg/Drivers/TimerDxe/TimerDxe.c
++++ b/ArmPkg/Drivers/TimerDxe/TimerDxe.c
+@@ -17,6 +17,7 @@
+ #include <Library/UefiLib.h>
+ #include <Library/PcdLib.h>
+ #include <Library/IoLib.h>
++#include <Library/TimerLib.h>
+ #include <Library/ArmGenericTimerCounterLib.h>
+ 
+ #include <Protocol/Timer.h>
+@@ -38,6 +39,131 @@ UINT64  mElapsedPeriod = 1;
+ // Cached copy of the Hardware Interrupt protocol instance
+ EFI_HARDWARE_INTERRUPT_PROTOCOL  *gInterrupt = NULL;
+ 
++//
++// [TDBG] one-shot interrupt bring-up diagnostics (remove once GICv3/arch-timer
++// bring-up is closed out)
++//
++STATIC volatile UINTN  mTdbgFired = 0;
++
++// [TDBG] diag GUID used to expose mTdbgFired to other modules (BdsDxe probe)
++// via a configuration table. Cross-image symbol linkage is not possible, so
++// BdsDxe scans gST->ConfigurationTable for this GUID and reads the counter.
++// Diag-only; remove together with the rest of the [TDBG] scaffolding.
++EFI_GUID  gTbTimerDiagGuid = {
++  0x63B2B4A1, 0xD4F8, 0x4C07, { 0x8E, 0x95, 0x2F, 0x6D, 0xA9, 0x14, 0x53, 0xC7 }
++};
++
++// GICR register offsets used by the probes: RD frame + SGI/PPI frame
++#define TDBG_GICR_RD_FRAME    0x10000
++#define TDBG_GICR_TYPER       0x0008
++#define TDBG_GICR_WAKER       0x0014
++#define TDBG_GICR_IGROUPR0    0x0080
++#define TDBG_GICR_ISENABLER0  0x0100
++#define TDBG_GICR_ISPENDR0    0x0200
++
++//
++// [TDBG] dbg36: lock-free static ring in BSS for IRQ sampling (zero DEBUG()
++// or helper calls inside TimerInterruptHandler).
++//
++#define TDBG_MAX_SAMPLES  16
++
++typedef struct {
++  UINT64   FireCount;
++  UINT64   CurrentCnt;
++  UINT64   CurrentSp;
++  UINT64   Elr;
++  UINT64   CntvCtl;
++  UINT64   CntvCtlPost;
++  EFI_TPL  CurrentTpl;
++} TDBG_IRQ_SAMPLE;
++
++STATIC TDBG_IRQ_SAMPLE  mTdbgSamples[TDBG_MAX_SAMPLES];
++STATIC volatile UINTN   mTdbgSampleCount = 0;
++
++//
++// [DBG50] 1-second heartbeat into the reserved P1DBG_Log slab.
++//
++// Why a fixed slot instead of DEBUG()/SerialPortWrite: an IRQ-context text
++// write interleaves with foreground DEBUG output at character granularity
++// (dbg36 finding), which corrupts both. A single overwritten struct with a
++// magic word is immune to that and is still readable after a reset with
++//
++//   md.l 0x980008000 8      (heartbeat)
++//   md.l 0x980008200 4      (reset marker, set by ArmPsciResetSystemLib)
++//
++// Slab 0x980000000..0x98001FFFF is Reserved/SYS_MEM (WRITE_BACK_XN) in
++// tb710fu MemoryMapLib, so these pages stay mapped in the DXE page tables.
++// 0x980008000 was the pre-dbg17 text ring; unused since the ring moved to
++// 0x980010000. 0x980008200 sits in the same 4 KiB page as the heartbeat, so
++// one flush covers both.
++//
++#define DBG50_HB_ADDR      0x980008000ULL
++#define DBG50_RST_ADDR     0x980008200ULL
++#define DBG50_HB_MAGIC     0x31354244ULL   // "DB51"
++#define DBG50_RST_MAGIC    0x52535421ULL   // "!TSR"
++#define DBG50_TICKS_PER_SEC  10ULL         // dbg51: 10 ticks = 0.1s resolution
++
++typedef struct {
++  UINT64  Magic;
++  UINT64  Sec;          // seconds since TimerInitialize
++  UINT64  Fires;        // cumulative timer IRQ count
++  UINT64  Tpl;          // TPL observed on entry
++  UINT64  CntvCtl;      // CNTV_CTL_EL0 at entry
++  UINT64  Sp;           // interrupted SP
++  UINT64  Elr;          // interrupted ELR
++  UINT64  SampleCount;  // mTdbgSampleCount at entry
++} DBG50_HEARTBEAT;
++
++STATIC volatile UINT64  mDbg50Fires = 0;
++STATIC volatile UINT64  mDbg50Sec   = 0;
++
++STATIC
++VOID
++Dbg50Flush (
++  IN VOID    *Addr,
++  IN UINT64  Len
++  )
++{
++  UINT64  Line;
++
++  for (Line = (UINT64)(UINTN)Addr & ~0x3FULL; Line < ((UINT64)(UINTN)Addr + Len); Line += 0x40) {
++    __asm__ __volatile__ ("dc cvac, %0" : : "r" (Line) : "memory");
++  }
++
++  __asm__ __volatile__ ("dsb sy" : : : "memory");
++}
++
++STATIC
++VOID
++Dbg50Heartbeat (
++  IN UINT64  CntvCtl,
++  IN EFI_TPL Tpl,
++  IN UINT64  Sp,
++  IN UINT64  Elr
++  )
++{
++  volatile DBG50_HEARTBEAT  *Hb;
++
++  mDbg50Fires++;
++  if ((mDbg50Fires % DBG50_TICKS_PER_SEC) != 0) {
++    return;
++  }
++
++  mDbg50Sec++;
++
++  Hb             = (volatile DBG50_HEARTBEAT *)(UINTN)DBG50_HB_ADDR;
++  Hb->Magic      = DBG50_HB_MAGIC;
++  Hb->Sec        = mDbg50Sec;
++  Hb->Fires      = mDbg50Fires;
++  Hb->Tpl        = (UINT64)Tpl;
++  Hb->CntvCtl    = CntvCtl;
++  Hb->Sp         = Sp;
++  Hb->Elr        = Elr;
++  Hb->SampleCount = (UINT64)mTdbgSampleCount;
++
++  Dbg50Flush ((VOID *)(UINTN)DBG50_HB_ADDR, sizeof (DBG50_HEARTBEAT));
++}
++
+ /**
+   This function registers the handler NotifyFunction so it is called every time
+   the timer interrupt fires.  It also passes the amount of time since the last
+@@ -290,50 +416,86 @@ TimerInterruptHandler (
+   )
+ {
+   EFI_TPL  OriginalTPL;
+-  UINT64   CurrentValue;
+-  UINT64   CompareValue;
++  UINT64   CurrentCnt;
++  UINT64   CurrentSp;
++  UINTN    CtrlReg;
++  UINTN    CtrlPost;
++  UINTN    SampleIdx;
++  BOOLEAN  IsActive;
+ 
+   //
+-  // DXE core uses this callback for the EFI timer tick. The DXE core uses locks
+-  // that raise to TPL_HIGH and then restore back to current level. Thus we need
+-  // to make sure TPL level is set to TPL_HIGH while we are handling the timer tick.
++  // Raise to TPL_HIGH_LEVEL first (keeps processor IRQ masked throughout the
++  // handler; RestoreTPL at the very end is the only place that re-enables IRQ).
+   //
+   OriginalTPL = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+ 
+-  // Signal end of interrupt early to help avoid losing subsequent ticks
+-  // from long duration handlers
+-  gInterrupt->EndOfInterrupt (gInterrupt, Source);
++  __asm__ __volatile__ ("mov %0, sp" : "=r" (CurrentSp));
++  CtrlReg    = ArmGenericTimerGetTimerCtrlReg ();
++  CurrentCnt = ArmGenericTimerGetSystemCount ();
++  mTdbgFired++;
++
++  // [DBG50] heartbeat: bumps a counter every tick, writes the slot once/second.
++  Dbg50Heartbeat ((UINT64)CtrlReg, OriginalTPL, CurrentSp,
++                  SystemContext.SystemContextAArch64->ELR);
+ 
+-  // Check if the timer interrupt is active
+-  if ((ArmGenericTimerGetTimerCtrlReg ()) & ARM_ARCH_TIMER_ISTATUS) {
+-    if (mTimerNotifyFunction != 0) {
+-      mTimerNotifyFunction (mTimerPeriod * mElapsedPeriod);
++  IsActive = ((CtrlReg & ARM_ARCH_TIMER_ISTATUS) != 0);
++
++  //
++  // 1. Level-triggered PPI MUST be deasserted BEFORE EndOfInterrupt:
++  //    rearm CNTV_CVAL_EL0 directly from CurrentCnt + mTimerTicks (never
++  //    accumulating a stale CVAL), then ISB and confirm ISTATUS is cleared.
++  //
++  if (IsActive) {
++    if (mTimerTicks != 0) {
++      ArmGenericTimerSetCompareVal (CurrentCnt + mTimerTicks);
++      ArmGenericTimerReenableTimer ();
++      ArmInstructionSynchronizationBarrier ();
++      CtrlPost = ArmGenericTimerGetTimerCtrlReg ();
++      if ((CtrlPost & ARM_ARCH_TIMER_ISTATUS) != 0) {
++        ArmGenericTimerSetCompareVal (ArmGenericTimerGetSystemCount () + mTimerTicks);
++        ArmInstructionSynchronizationBarrier ();
++        CtrlPost = ArmGenericTimerGetTimerCtrlReg ();
++      }
++    } else {
++      ArmGenericTimerDisableTimer ();
++      ArmInstructionSynchronizationBarrier ();
++      CtrlPost = ArmGenericTimerGetTimerCtrlReg ();
+     }
++  } else {
++    CtrlPost = CtrlReg;
++  }
++
++  //
++  // Lock-free snapshot into static array (pure memory stores, zero DEBUG()).
++  //
++  SampleIdx = mTdbgSampleCount;
++  if (SampleIdx < TDBG_MAX_SAMPLES) {
++    mTdbgSamples[SampleIdx].FireCount   = (UINT64)mTdbgFired;
++    mTdbgSamples[SampleIdx].CurrentCnt  = CurrentCnt;
++    mTdbgSamples[SampleIdx].CurrentSp   = CurrentSp;
++    mTdbgSamples[SampleIdx].Elr         = SystemContext.SystemContextAArch64->ELR;
++    mTdbgSamples[SampleIdx].CntvCtl     = (UINT64)CtrlReg;
++    mTdbgSamples[SampleIdx].CntvCtlPost = (UINT64)CtrlPost;
++    mTdbgSamples[SampleIdx].CurrentTpl  = OriginalTPL;
++    mTdbgSampleCount                    = SampleIdx + 1;
++  }
+ 
+-    //
+-    // Reload the Timer
+-    //
+-
+-    // Get current counter value
+-    CurrentValue = ArmGenericTimerGetSystemCount ();
+-    // Get the counter value to compare with
+-    CompareValue = ArmGenericTimerGetCompareVal ();
+-
+-    // This loop is needed in case we missed interrupts (eg: case when the interrupt handling
+-    // has taken longer than mTickPeriod).
+-    // Note: Physical Counter is counting up
+-    mElapsedPeriod = 0;
+-    do {
+-      CompareValue += mTimerTicks;
+-      mElapsedPeriod++;
+-    } while (CompareValue < CurrentValue);
+-
+-    // Set next compare value
+-    ArmGenericTimerSetCompareVal (CompareValue);
+-    ArmGenericTimerReenableTimer ();
+-    ArmInstructionSynchronizationBarrier ();
++  //
++  // 2. Signal EndOfInterrupt ONLY after ISTATUS is cleared and serialized,
++  //    while still at TPL_HIGH_LEVEL with PSTATE.I masked.
++  //
++  gInterrupt->EndOfInterrupt (gInterrupt, Source);
++
++  //
++  // 3. Notify DXE Core timer tick (runs at TPL_HIGH_LEVEL, never unmasks IRQ).
++  //
++  if (IsActive && (mTimerNotifyFunction != NULL)) {
++    mTimerNotifyFunction (mTimerPeriod);
+   }
+ 
++  //
++  // 4. Restore TPL last (may unmask IRQ and dispatch pending TPL_NOTIFY events).
++  //
+   gBS->RestoreTPL (OriginalTPL);
+ }
+ 
+@@ -434,6 +596,70 @@ TimerInitialize (
+   TimerCtrlReg = ARM_ARCH_TIMER_ENABLE;
+   ArmGenericTimerSetTimerCtrlReg (TimerCtrlReg);
+ 
++  //
++  // [TDBG] expose the fire counter to other modules (BdsDxe probe) through a
++  // configuration table; remove together with the rest of the [TDBG] block.
++  //
++  gBS->InstallConfigurationTable (&gTbTimerDiagGuid, (VOID *)&mTdbgFired);
++
++  //
++  // [TDBG] dbg36: short 50ms sampling window with zero prints during the wait,
++  // then dump the captured static snapshots once and return immediately so
++  // downstream drivers (SimpleFbDxe / BdsDxe) proceed.
++  //
++  {
++    UINTN   TdbgGicd = (UINTN)PcdGet64 (PcdGicDistributorBase);
++    UINTN   TdbgGicr = (UINTN)PcdGet64 (PcdGicRedistributorsBase);
++    UINT64  TdbgFreq = (UINT64)ArmGenericTimerGetTimerFreq ();
++    UINT64  TdbgCntBefore;
++    UINT64  TdbgCntAfter;
++    UINTN   TdbgCount;
++    UINTN   TdbgFiredSnap;
++    UINTN   Idx;
++
++    TdbgCntBefore = ArmGenericTimerGetSystemCount ();
++    MicroSecondDelay (50000);
++    TdbgCntAfter  = ArmGenericTimerGetSystemCount ();
++    TdbgFiredSnap = mTdbgFired;
++    TdbgCount     = mTdbgSampleCount;
++    if (TdbgCount > TDBG_MAX_SAMPLES) {
++      TdbgCount = TDBG_MAX_SAMPLES;
++    }
++
++    DEBUG ((
++      DEBUG_ERROR,
++      "[TDBG] 50ms window: fired=%lu samples=%lu dt=%luus GICD=0x%x WAKER=0x%x ISPENDR0=0x%x CTL=0x%lx\n",
++      (UINT64)TdbgFiredSnap,
++      (UINT64)TdbgCount,
++      (TdbgFreq != 0) ? DivU64x64Remainder (MultU64x64 (TdbgCntAfter - TdbgCntBefore, 1000000ULL), TdbgFreq, NULL) : 0ULL,
++      MmioRead32 (TdbgGicd),
++      MmioRead32 (TdbgGicr + TDBG_GICR_WAKER),
++      MmioRead32 (TdbgGicr + TDBG_GICR_RD_FRAME + TDBG_GICR_ISPENDR0),
++      (UINT64)ArmGenericTimerGetTimerCtrlReg ()
++      ));
++
++    for (Idx = 0; Idx < TdbgCount; Idx++) {
++      UINT64  DeltaCnt;
++      UINT64  DeltaUs;
++
++      DeltaCnt = (Idx == 0) ? 0ULL : (mTdbgSamples[Idx].CurrentCnt - mTdbgSamples[Idx - 1].CurrentCnt);
++      DeltaUs  = ((Idx == 0) || (TdbgFreq == 0)) ? 0ULL : DivU64x64Remainder (MultU64x64 (DeltaCnt, 1000000ULL), TdbgFreq, NULL);
++
++      DEBUG ((
++        DEBUG_ERROR,
++        "[TDBG] #%lu dCNT=%lu(%luus) SP=0x%lx ELR=0x%lx CTL=0x%lx->0x%lx TPL=%u\n",
++        mTdbgSamples[Idx].FireCount,
++        DeltaCnt,
++        DeltaUs,
++        mTdbgSamples[Idx].CurrentSp,
++        mTdbgSamples[Idx].Elr,
++        mTdbgSamples[Idx].CntvCtl,
++        mTdbgSamples[Idx].CntvCtlPost,
++        (UINT32)mTdbgSamples[Idx].CurrentTpl
++        ));
++    }
++  }
++
+   // Register for an ExitBootServicesEvent
+   Status = gBS->CreateEvent (EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_NOTIFY, ExitBootServicesEvent, NULL, &EfiExitBootServicesEvent);
+   ASSERT_EFI_ERROR (Status);
+diff --git a/ArmPkg/Drivers/TimerDxe/TimerDxe.inf b/ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+index 8b2d4b0fab..2d0f532721 100644
+--- a/ArmPkg/Drivers/TimerDxe/TimerDxe.inf
++++ b/ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+@@ -35,6 +35,7 @@
+   DebugLib
+   UefiDriverEntryPoint
+   IoLib
++  TimerLib
+   ArmGenericTimerCounterLib
+ 
+ [Guids]
+@@ -49,6 +50,8 @@
+   gArmTokenSpaceGuid.PcdArmArchTimerIntrNum
+   gArmTokenSpaceGuid.PcdArmArchTimerVirtIntrNum
+   gArmTokenSpaceGuid.PcdArmArchTimerHypIntrNum
++  gArmTokenSpaceGuid.PcdGicDistributorBase
++  gArmTokenSpaceGuid.PcdGicRedistributorsBase
+ 
+ [Depex]
+   gHardwareInterruptProtocolGuid
+diff --git a/ArmPkg/Include/Library/ArmGicLib.h b/ArmPkg/Include/Library/ArmGicLib.h
+index f50128ed80..9853073495 100644
+--- a/ArmPkg/Include/Library/ArmGicLib.h
++++ b/ArmPkg/Include/Library/ArmGicLib.h
+@@ -115,6 +115,11 @@
+ 
+ // GIC Redistributor Control frame
+ #define ARM_GICR_TYPER  0x0008          // Redistributor Type Register
++#define ARM_GICR_WAKER  0x0014          // Redistributor Wakeup Register
++
++// GIC Redistributor WAKER bit assignments
++#define ARM_GICR_WAKER_PROCESSOR_SLEEP  (1 << 1)  // ProcessorSleep: RD sleep request pending
++#define ARM_GICR_WAKER_CHILDREN_ASLEEP  (1 << 2)  // ChildrenAsleep: RD quiescent state complete
+ 
+ // GIC Redistributor TYPER bit assignments
+ #define ARM_GICR_TYPER_PLPIS      (1 << 0)                // Physical LPIs
+diff --git a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c
+index fbbecdc528..9378c27017 100644
+--- a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c
++++ b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c
+@@ -59,7 +59,14 @@ ArmGenericTimerGetTimerFreq (
+   VOID
+   )
+ {
+-  return ArmReadCntFrq ();
++  UINTN Freq;
++
++  Freq = ArmReadCntFrq ();
++  if (!Freq) {
++    Freq = FixedPcdGet64 (PcdTimerFreqOverwrite);
++  }
++
++  return Freq;
+ }
+ 
+ UINTN
+diff --git a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf
+index c37f2729b1..0462650680 100644
+--- a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf
++++ b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf
+@@ -22,7 +22,12 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   ArmPkg/ArmPkg.dec
++  SiliciumPkg/SiliciumPkg.dec
+ 
+ [LibraryClasses]
+   ArmLib
+   BaseLib
++  PcdLib
++
++[FixedPcd]
++  gSiliciumPkgTokenSpaceGuid.PcdTimerFreqOverwrite
+diff --git a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
+index 893125a111..4b1018b8dc 100644
+--- a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
++++ b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
+@@ -59,7 +59,14 @@ ArmGenericTimerGetTimerFreq (
+   VOID
+   )
+ {
+-  return ArmReadCntFrq ();
++  UINTN Freq;
++
++  Freq = ArmReadCntFrq ();
++  if (!Freq) {
++    Freq = FixedPcdGet64 (PcdTimerFreqOverwrite);
++  }
++
++  return Freq;
+ }
+ 
+ UINTN
+diff --git a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf
+index 89fcb71c5f..5c29ece5a6 100644
+--- a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf
++++ b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf
+@@ -22,7 +22,12 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   ArmPkg/ArmPkg.dec
++  SiliciumPkg/SiliciumPkg.dec
+ 
+ [LibraryClasses]
+   ArmLib
+   BaseLib
++  PcdLib
++
++[FixedPcd]
++  gSiliciumPkgTokenSpaceGuid.PcdTimerFreqOverwrite
+diff --git a/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.c b/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.c
+index 2597afa5b4..f67d981fe7 100644
+--- a/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.c
++++ b/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.c
+@@ -21,6 +21,49 @@
+ #include <Library/ResetSystemLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ 
++//
++// [DBG50] Reset breadcrumb.
++//
++// A software-initiated reset on this board is indistinguishable from a hard
++// crash / APSS power collapse afterwards: both end up in XBL and then in
++// 05c6:900e. So before issuing the PSCI call, stamp a marker into the reserved
++// P1DBG_Log slab (readable from the U-Boot shell after the reset):
++//
++//   md.l 0x980008200 4     -> !TSR, reason_code, caller's LR, ELR
++//
++// ResetType is encoded in the low bits of [1] so the readback says which
++// path was taken (1 cold / 2 warm / 3 shutdown) and the PC in [2] says who.
++//
++#define DBG50_RST_ADDR   0x980008200ULL
++#define DBG50_RST_MAGIC  0x52535421ULL   // "!TSR"
++
++STATIC
++VOID
++Dbg50MarkReset (
++  IN UINT64  Code
++  )
++{
++  volatile UINT64  *Slot;
++  UINT64           Lr;
++  UINT64           Elr;
++  UINT64           Line;
++
++  __asm__ __volatile__ ("mov %0, x30" : "=r" (Lr));
++  __asm__ __volatile__ ("mrs %0, elr_el1" : "=r" (Elr));
++
++  Slot    = (volatile UINT64 *)(UINTN)DBG50_RST_ADDR;
++  Slot[0] = DBG50_RST_MAGIC;
++  Slot[1] = Code;
++  Slot[2] = Lr;
++  Slot[3] = Elr;
++
++  for (Line = DBG50_RST_ADDR & ~0x3FULL; Line < (DBG50_RST_ADDR + 0x20); Line += 0x40) {
++    __asm__ __volatile__ ("dc cvac, %0" : : "r" (Line) : "memory");
++  }
++
++  __asm__ __volatile__ ("dsb sy" : : : "memory");
++}
++
+ /**
+   Library constructor. This function does nothing, but this library may depend
+   on other libraries that do have a non-trivial constructor, which the
+@@ -52,6 +95,7 @@ ResetCold (
+   ARM_MONITOR_ARGS  Args;
+ 
+   // Send a PSCI 0.2 SYSTEM_RESET command
++  Dbg50MarkReset (1);   // [DBG50] 1 = cold
+   Args.Arg0 = ARM_SMC_ID_PSCI_SYSTEM_RESET;
+ 
+   ArmMonitorCall (&Args);
+@@ -71,6 +115,7 @@ ResetWarm (
+ {
+   ARM_MONITOR_ARGS  Args;
+ 
++  Dbg50MarkReset (2);   // [DBG50] 2 = warm
+   Args.Arg0 = ARM_SMC_ID_PSCI_FEATURES;
+   Args.Arg1 = ARM_SMC_ID_PSCI_SYSTEM_RESET2_AARCH64;
+ 
+@@ -108,6 +153,7 @@ ResetShutdown (
+   ARM_MONITOR_ARGS  Args;
+ 
+   // Send a PSCI 0.2 SYSTEM_RESET command
++  Dbg50MarkReset (3);   // [DBG50] 3 = shutdown
+   Args.Arg0 = ARM_SMC_ID_PSCI_SYSTEM_OFF;
+ 
+   ArmMonitorCall (&Args);
+diff --git a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c
+index 5bba6ea816..8ad07ceb59 100644
+--- a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c
++++ b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c
+@@ -6,6 +6,8 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ **/
+ 
++#include <Library/UefiRuntimeServicesTableLib.h>
++
+ #include "BootManagerMenu.h"
+ 
+ EFI_HII_HANDLE  gStringPackHandle;
+@@ -344,9 +346,9 @@ IgnoreBootOption (
+   }
+ 
+   //
+-  // Ignore the hidden/inactive boot option.
++  // Ignore "UEFI Misc Device" boot options.
+   //
+-  if (((BootOption->Attributes & LOAD_OPTION_HIDDEN) != 0) || ((BootOption->Attributes & LOAD_OPTION_ACTIVE) == 0)) {
++  if (BootOption->Description != NULL && StrnCmp (BootOption->Description, L"UEFI Misc Device", 16) == 0) {
+     return TRUE;
+   }
+ 
+@@ -379,7 +381,7 @@ InitializeBootMenuData (
+   }
+ 
+   BootMenuData->TitleToken[0] = STRING_TOKEN (STR_BOOT_POPUP_MENU_TITLE_STRING);
+-  BootMenuData->PtrTokens     = AllocateZeroPool (BootOptionCount * sizeof (EFI_STRING_ID));
++  BootMenuData->PtrTokens     = AllocateZeroPool ((BootOptionCount + 2) * sizeof (EFI_STRING_ID));
+   ASSERT (BootMenuData->PtrTokens != NULL);
+ 
+   //
+@@ -399,10 +401,19 @@ InitializeBootMenuData (
+                                             );
+   }
+ 
++  //
++  // Add Power Off Option
++  //
++  BootMenuData->PtrTokens[StrIndex++] = HiiSetString (gStringPackHandle, 0, L"Power Off", NULL);
++
++  //
++  // Add Exit Option
++  //
++  BootMenuData->PtrTokens[StrIndex++] = HiiSetString (gStringPackHandle, 0, L"Exit", NULL);
++
+   BootMenuData->ItemCount    = StrIndex;
+   BootMenuData->HelpToken[0] = STRING_TOKEN (STR_BOOT_POPUP_MENU_HELP1_STRING);
+   BootMenuData->HelpToken[1] = STRING_TOKEN (STR_BOOT_POPUP_MENU_HELP2_STRING);
+-  BootMenuData->HelpToken[2] = STRING_TOKEN (STR_BOOT_POPUP_MENU_HELP3_STRING);
+   InitializeBootMenuScreen (BootMenuData);
+   BootMenuData->SelectItem = 0;
+   return EFI_SUCCESS;
+@@ -468,7 +479,7 @@ BootMenuSelectItem (
+       BootMenuData->ScrollBarControl.LastItem  = WantSelectItem;
+     }
+ 
+-    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
++    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+     FirstItem   = BootMenuData->ScrollBarControl.FirstItem;
+     LastItem    = BootMenuData->ScrollBarControl.LastItem;
+     TopShadeNum = 0;
+@@ -539,7 +550,7 @@ BootMenuSelectItem (
+   //
+   FirstItem = BootMenuData->ScrollBarControl.FirstItem;
+   if ((WantSelectItem != BootMenuData->SelectItem) && !RePaintItems) {
+-    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
++    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+     String   = HiiGetString (gStringPackHandle, BootMenuData->PtrTokens[BootMenuData->SelectItem], NULL);
+     PrintCol = StartCol  + 1;
+     PrintRow = StartRow + 3 + BootMenuData->SelectItem - FirstItem;
+@@ -550,7 +561,7 @@ BootMenuSelectItem (
+   //
+   // Print want to select item
+   //
+-  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
++  gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
+   String   = HiiGetString (gStringPackHandle, BootMenuData->PtrTokens[WantSelectItem], NULL);
+   PrintCol = StartCol  + 1;
+   PrintRow = StartRow + TITLE_TOKEN_COUNT + 2 + WantSelectItem - FirstItem;
+@@ -589,7 +600,7 @@ DrawBootPopupMenu (
+   gST->ConOut->ClearScreen (gST->ConOut);
+ 
+   SavedAttribute = gST->ConOut->Mode->Attribute;
+-  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
++  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+   Width              = BootMenuData->MenuScreen.Width;
+   StartCol           = BootMenuData->MenuScreen.StartCol;
+   StartRow           = BootMenuData->MenuScreen.StartRow;
+@@ -754,6 +765,16 @@ BootFromSelectOption (
+       break;
+     }
+   }
++
++  // Power Off
++  if (SelectItem == ItemNum) {
++    gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++  }
++
++  // Exit
++  if (SelectItem == ItemNum + 1) {
++    gBS->Exit (gImageHandle, EFI_SUCCESS, 0, NULL);
++  }
+ }
+ 
+ /**
+diff --git a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h
+index 697a44aeae..8b45ad193d 100644
+--- a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h
++++ b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h
+@@ -22,7 +22,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Protocol/BootLogo.h>
+ 
+ #define TITLE_TOKEN_COUNT  1
+-#define HELP_TOKEN_COUNT   3
++#define HELP_TOKEN_COUNT   2
+ 
+ typedef struct _BOOT_MENU_SCREEN {
+   UINTN    StartCol;
+diff --git a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h
+index d775ca1042..e229b1624a 100644
+--- a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h
++++ b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h
+@@ -133,10 +133,10 @@ typedef struct _USB_HUB_API    USB_HUB_API;
+ #define USB_CLEAR_FEATURE_REQUEST_TIMEOUT  10
+ 
+ //
+-// Bus raises TPL to TPL_NOTIFY to serialize all its operations
++// Bus raises TPL to TPL_CALLBACK to serialize all its operations
+ // to protect shared data structures.
+ //
+-#define  USB_BUS_TPL  TPL_NOTIFY
++#define  USB_BUS_TPL  TPL_CALLBACK
+ 
+ #define  USB_INTERFACE_SIGNATURE  SIGNATURE_32 ('U', 'S', 'B', 'I')
+ #define  USB_BUS_SIGNATURE        SIGNATURE_32 ('U', 'S', 'B', 'B')
+diff --git a/MdeModulePkg/Universal/BdsDxe/BdsDxe.inf b/MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+index 971b271729..7d263af473 100644
+--- a/MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
++++ b/MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+@@ -37,6 +37,10 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
++  ArmPkg/ArmPkg.dec
++
++[Pcd.common]
++  gArmTokenSpaceGuid.PcdGicRedistributorsBase
+ 
+ [LibraryClasses]
+   DevicePathLib
+@@ -54,6 +58,8 @@
+   PlatformBootManagerLib
+   PcdLib
+   PrintLib
++  IoLib
++  ArmGenericTimerCounterLib
+ 
+ [Guids]
+   gEfiGlobalVariableGuid                        ## SOMETIMES_PRODUCES ## Variable:L"BootNext" (The number of next boot option)
+diff --git a/MdeModulePkg/Universal/BdsDxe/BdsEntry.c b/MdeModulePkg/Universal/BdsDxe/BdsEntry.c
+index d3c1dff3be..3f4f386328 100644
+--- a/MdeModulePkg/Universal/BdsDxe/BdsEntry.c
++++ b/MdeModulePkg/Universal/BdsDxe/BdsEntry.c
+@@ -16,6 +16,16 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "Language.h"
+ #include "HwErrRecSupport.h"
+ #include <Library/VariablePolicyHelperLib.h>
++#include <Library/IoLib.h>
++#include <Library/ArmGicLib.h>
++#include <Library/ArmGenericTimerCounterLib.h>
++
++// [BDS-TDBG] must match gTbTimerDiagGuid in TimerDxe.c; used to read the timer
++// IRQ fire counter exposed via configuration table. Diag-only, remove with the
++// rest of the [TDBG] scaffolding once GICv3/arch-timer bring-up is closed out.
++STATIC CONST EFI_GUID  gTbTimerDiagGuid = {
++  0x63B2B4A1, 0xD4F8, 0x4C07, { 0x8E, 0x95, 0x2F, 0x6D, 0xA9, 0x14, 0x53, 0xC7 }
++};
+ 
+ #define SET_BOOT_OPTION_SUPPORT_KEY_COUNT(a, c)  { \
+       (a) = ((a) & ~EFI_BOOT_OPTION_SUPPORT_COUNT) | (((c) << LowBitSet32 (EFI_BOOT_OPTION_SUPPORT_COUNT)) & EFI_BOOT_OPTION_SUPPORT_COUNT); \
+@@ -254,16 +264,23 @@ BdsWaitForSingleEvent (
+       //
+       // Wait for the original event or the timer
+       //
+-      WaitList[0] = Event;
+-      WaitList[1] = TimerEvent;
+-      Status      = gBS->WaitForEvent (2, WaitList, &Index);
+-      ASSERT_EFI_ERROR (Status);
+-      gBS->CloseEvent (TimerEvent);
++      if (Event != NULL) {
++        WaitList[0] = Event;
++        WaitList[1] = TimerEvent;
++        Status      = gBS->WaitForEvent (2, WaitList, &Index);
++        ASSERT_EFI_ERROR (Status);
++        gBS->CloseEvent (TimerEvent);
+ 
+-      //
+-      // If the timer expired, change the return to timed out
+-      //
+-      if (Index == 1) {
++        //
++        // If the timer expired, change the return to timed out
++        //
++        if (Index == 1) {
++          Status = EFI_TIMEOUT;
++        }
++      } else {
++        Status = gBS->WaitForEvent (1, &TimerEvent, &Index);
++        ASSERT_EFI_ERROR (Status);
++        gBS->CloseEvent (TimerEvent);
+         Status = EFI_TIMEOUT;
+       }
+     }
+@@ -328,17 +345,52 @@ BdsWait (
+   while (TimeoutRemain != 0) {
+     DEBUG ((DEBUG_INFO, "[Bds]BdsWait(%d)..Zzzz...\n", (UINTN)TimeoutRemain));
+     PlatformBootManagerWaitCallback (TimeoutRemain);
++    DEBUG ((DEBUG_ERROR, "[Bds27] loop: after WaitCallback(%d)\n", (UINTN)TimeoutRemain));
+ 
+     BdsReadKeys (); // BUGBUG: Only reading can signal HotkeyTriggered
+                     //         Can be removed after all keyboard drivers invoke callback in timer callback.
++    DEBUG ((DEBUG_ERROR, "[Bds27] loop: after BdsReadKeys\n"));
+ 
+-    if (HotkeyTriggered != NULL) {
+-      Status = BdsWaitForSingleEvent (HotkeyTriggered, EFI_TIMER_PERIOD_SECONDS (1));
+-      if (!EFI_ERROR (Status)) {
+-        break;
++    //
++    // [BDS-TDBG] one line per loop iteration (~1s apart, no spam): if
++    // WaitForSingleEvent still hangs below, this pins whether the timer IRQ
++    // counter advanced, whether IRQs/FIQs are masked at the CPU level
++    // (DAIF), whether TPL is stuck high, whether the Redistributor went
++    // back to sleep (GICR_WAKER), and whether the CNTV compare keeps
++    // being reprogrammed ahead of the counter.
++    //
++    {
++      UINTN   TdbgIdx;
++      UINTN   TdbgFires = 0;
++      UINT64  TdbgDaif;
++
++      for (TdbgIdx = 0; TdbgIdx < gST->NumberOfTableEntries; TdbgIdx++) {
++        if (CompareMem (&gST->ConfigurationTable[TdbgIdx].VendorGuid, &gTbTimerDiagGuid, sizeof (EFI_GUID)) == 0) {
++          TdbgFires = *(volatile UINTN *)gST->ConfigurationTable[TdbgIdx].VendorTable;
++          break;
++        }
+       }
+-    } else {
+-      gBS->Stall (1000000);
++
++      __asm__ __volatile__ ("mrs %0, daif" : "=r" (TdbgDaif));
++
++      DEBUG ((
++        DEBUG_ERROR,
++        "[BDS-TDBG] fires=%lu TPL=%d DAIF=0x%lx WAKER=0x%x CNTV_CTL=0x%lx CNT=0x%lx CVAL=0x%lx\n",
++        (UINT64)TdbgFires,
++        (UINTN)EfiGetCurrentTpl (),
++        TdbgDaif,
++        MmioRead32 ((UINTN)PcdGet64 (PcdGicRedistributorsBase) + ARM_GICR_WAKER),
++        (UINT64)ArmGenericTimerGetTimerCtrlReg (),
++        (UINT64)ArmGenericTimerGetSystemCount (),
++        (UINT64)ArmGenericTimerGetCompareVal ()
++        ));
++    }
++
++    DEBUG ((DEBUG_ERROR, "[Bds37] loop: before WaitForSingleEvent\n"));
++    Status = BdsWaitForSingleEvent (HotkeyTriggered, EFI_TIMER_PERIOD_SECONDS (1));
++    DEBUG ((DEBUG_ERROR, "[Bds37] loop: after WaitForSingleEvent: %r\n", Status));
++    if ((HotkeyTriggered != NULL) && !EFI_ERROR (Status)) {
++      break;
+     }
+ 
+     //
+@@ -986,6 +1038,7 @@ BdsEntry (
+   //
+   // Boot to Boot Manager Menu when EFI_OS_INDICATIONS_BOOT_TO_FW_UI is set. Skip HotkeyBoot
+   //
++  DEBUG ((DEBUG_ERROR, "[Bds27] before OsIndication GetVariable\n"));
+   DataSize = sizeof (UINT64);
+   Status   = gRT->GetVariable (
+                     EFI_OS_INDICATIONS_VARIABLE_NAME,
+@@ -994,6 +1047,7 @@ BdsEntry (
+                     &DataSize,
+                     &OsIndication
+                     );
++  DEBUG ((DEBUG_ERROR, "[Bds27] after OsIndication GetVariable: %r\n", Status));
+   if (EFI_ERROR (Status)) {
+     OsIndication = 0;
+   }
+@@ -1027,10 +1081,13 @@ BdsEntry (
+   DEBUG ((DEBUG_INFO, "[Bds]=============End Load Options Dumping=============\n"));
+   DEBUG_CODE_END ();
+ 
++  DEBUG ((DEBUG_ERROR, "[Bds27] before GetBootManagerMenu\n"));
++
+   //
+   // BootManagerMenu doesn't contain the correct information when return status is EFI_NOT_FOUND.
+   //
+   BootManagerMenuStatus = EfiBootManagerGetBootManagerMenu (&BootManagerMenu);
++  DEBUG ((DEBUG_ERROR, "[Bds27] after GetBootManagerMenu: %r\n", BootManagerMenuStatus));
+ 
+   BootFwUi         = (BOOLEAN)((OsIndication & EFI_OS_INDICATIONS_BOOT_TO_FW_UI) != 0);
+   PlatformRecovery = (BOOLEAN)((OsIndication & EFI_OS_INDICATIONS_START_PLATFORM_RECOVERY) != 0);
+diff --git a/MdePkg/Library/BaseCpuLib/AArch64/CpuSleep.S b/MdePkg/Library/BaseCpuLib/AArch64/CpuSleep.S
+index 6853e0c56e..62834cd844 100644
+--- a/MdePkg/Library/BaseCpuLib/AArch64/CpuSleep.S
++++ b/MdePkg/Library/BaseCpuLib/AArch64/CpuSleep.S
+@@ -30,5 +30,5 @@ GCC_ASM_EXPORT(CpuSleep)
+ 
+ ASM_PFX(CpuSleep):
+     AARCH64_BTI(c)
+-    wfi
++    // wfi disabled on SM8650 bare-metal: WFI collapses APSS power domain into EDL (9008)
+     ret
+diff --git a/SecurityPkg/Library/AuthVariableLib/AuthService.c b/SecurityPkg/Library/AuthVariableLib/AuthService.c
+index c60bb81939..3a333a1ca6 100644
+--- a/SecurityPkg/Library/AuthVariableLib/AuthService.c
++++ b/SecurityPkg/Library/AuthVariableLib/AuthService.c
+@@ -29,6 +29,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include <Protocol/VariablePolicy.h>
+ #include <Library/VariablePolicyLib.h>
++#include <Library/UefiRuntimeLib.h>
+ 
+ #define SHA_DIGEST_SIZE_MAX  SHA512_DIGEST_SIZE
+ 
+@@ -2632,6 +2633,10 @@ VerifyTimeBasedPayloadAndUpdate (
+   AUTH_VARIABLE_INFO             OrgVariableInfo;
+   BOOLEAN                        IsDel;
+ 
++  if (EfiAtRuntime ()) {
++    return EFI_WRITE_PROTECTED;
++  }
++
+   ZeroMem (&OrgVariableInfo, sizeof (OrgVariableInfo));
+   FindStatus = mAuthVarLibContextIn->FindVariable (
+                                        VariableName,
+diff --git a/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf b/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
+index 1c8421cfa5..0ee7f6a31d 100644
+--- a/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
++++ b/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
+@@ -45,6 +45,7 @@
+   VariablePolicyLib
+   CryptoIndicatorRegistrationLib  # MU_CHANGE
+   EcitEncodingLib  # MU_CHANGE
++  UefiRuntimeLib
+ 
+ # MU_CHANGE [BEGIN] - TCBZ2506
+ [FeaturePcd]
+diff --git a/ShellPkg/Application/Shell/Shell.c b/ShellPkg/Application/Shell/Shell.c
+index e2dd95b3c4..7a59ccb2a7 100644
+--- a/ShellPkg/Application/Shell/Shell.c
++++ b/ShellPkg/Application/Shell/Shell.c
+@@ -10,6 +10,10 @@
+ **/
+ 
+ #include "Shell.h"
++#include <IndustryStandard/Acpi.h>
++#include <Guid/Acpi.h>
++#include <Protocol/SimpleFileSystem.h>
++#include <Library/UefiBootManagerLib.h>
+ 
+ //
+ // Initialize the global structure
+@@ -253,6 +257,291 @@ ContainsSplit (
+   return (BOOLEAN)((TempSpot != NULL) && (*TempSpot != CHAR_NULL));
+ }
+ 
++//
++// dbg94: strictly read-only SPMI Arbiter v7 observer helper (never writes
++// to any SPMI channel; safe for EE3/ADSP-owned PM8550B peripherals).
++//
++STATIC
++BOOLEAN
++ShellSpmiObsReadByte (
++  IN  UINT32  Ppid,
++  IN  UINT8   RegOff,
++  OUT UINT8   *OutVal
++  )
++{
++  CONST UINT64  SpmiCore = 0x0C400000ULL;
++  UINT32        Ver;
++  UINT32        Apid;
++  UINT32        Found = 0xFFFFFFFFU;
++  UINT64        Obs;
++  UINT32        St = 0;
++  UINT32        i;
++
++  Ver = *(volatile UINT32 *)(UINTN)SpmiCore;
++  if ((Ver & 0xF0000000U) != 0x70000000U) {
++    return FALSE;
++  }
++  for (Apid = 0; Apid < 1024; Apid++) {
++    UINT32  V = *(volatile UINT32 *)(UINTN)(SpmiCore + 0x2000ULL + 4ULL * Apid);
++    if (V != 0 && (((V >> 8) & 0xFFFU) == Ppid)) {
++      Found = Apid;
++      break;
++    }
++  }
++  if (Found == 0xFFFFFFFFU) {
++    return FALSE;
++  }
++  Obs = 0x0C440000ULL + 0x20ULL * Found;
++  *(volatile UINT32 *)(UINTN)(Obs + 0x04) = 0;
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++  *(volatile UINT32 *)(UINTN)(Obs + 0x00) = (1U << 27) | ((UINT32)RegOff << 4);
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++  for (i = 0; i < 1000; i++) {
++    St = *(volatile UINT32 *)(UINTN)(Obs + 0x08);
++    if ((St & 1U) != 0) {
++      break;
++    }
++    gBS->Stall (1);
++  }
++  if (((St & 1U) == 0) || ((St & 0xEU) != 0)) {
++    return FALSE;
++  }
++  *OutVal = (UINT8)(*(volatile UINT32 *)(UINTN)(Obs + 0x18) & 0xFFU);
++  return TRUE;
++}
++
++STATIC
++VOID
++ShellLogPm8550bUsbState (
++  IN CONST CHAR8   *Tag,
++  IN CONST CHAR16  *TagW
++  )
++{
++  UINT8    R2B44 = 0xEE, R2B06 = 0xEE, R2B08 = 0xEE;
++  UINT8    R2706 = 0xEE, R2740 = 0xEE;
++  UINT8    RFD46 = 0xEE, RFDE8 = 0xEE, RFDED = 0xEE;
++  BOOLEAN  Ok2B  = ShellSpmiObsReadByte (0x72B, 0x44, &R2B44);
++  ShellSpmiObsReadByte (0x72B, 0x06, &R2B06);
++  ShellSpmiObsReadByte (0x72B, 0x08, &R2B08);
++  ShellSpmiObsReadByte (0x727, 0x06, &R2706);
++  ShellSpmiObsReadByte (0x727, 0x40, &R2740);
++  ShellSpmiObsReadByte (0x7FD, 0x46, &RFD46);
++  ShellSpmiObsReadByte (0x7FD, 0xE8, &RFDE8);
++  ShellSpmiObsReadByte (0x7FD, 0xED, &RFDED);
++  (VOID)TagW;
++  DEBUG ((
++    DEBUG_ERROR,
++    "[PIL-DBG] %a PM8550B(ok=%u): 2B44=%02x 2B06=%02x 2B08=%02x 2706=%02x 2740=%02x FD(46=%02x E8=%02x ED=%02x)\n",
++    Tag,
++    Ok2B ? 1 : 0,
++    R2B44, R2B06, R2B08,
++    R2706, R2740,
++    RFD46, RFDE8, RFDED
++    ));
++}
++
++//
++// dbg95: JEDEC UFS HCI Query Request helper (UTRL slot 31) for reading
++// per-LUN bLUWriteProtect descriptors and arming hardware fPowerOnWPEn
++// before handing off UFS0 (QCOM24A5) to Windows storufs.sys.
++//
++STATIC EFI_PHYSICAL_ADDRESS  mShellUfsUcd = 0;
++
++STATIC
++VOID
++ShellDcCivac (
++  IN VOID   *Addr,
++  IN UINTN  Len
++  )
++{
++  UINTN  P   = (UINTN)Addr & ~(UINTN)63;
++  UINTN  End = (UINTN)Addr + Len;
++
++  for (; P < End; P += 64) {
++    __asm__ __volatile__ ("dc civac, %0" :: "r" (P) : "memory");
++  }
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++}
++
++STATIC
++EFI_STATUS
++ShellUfsQueryRaw (
++  IN  UINT64  Base,
++  IN  UINT8   QueryFunc,
++  IN  UINT8   Opcode,
++  IN  UINT8   Idn,
++  IN  UINT8   Index,
++  IN  UINT16  DataLen,
++  OUT UINT8   *RespCode,
++  OUT UINT8   *FlagOut,
++  OUT UINT8   *DescOut,
++  IN  UINTN   DescMax
++  )
++{
++  UINT64           Utrl;
++  volatile UINT32  *Trd;
++  volatile UINT8   *U;
++  EFI_TPL          Old;
++  UINT32           Spin;
++  EFI_STATUS       St;
++  CONST UINT32     Slot = 31;
++
++  if (RespCode != NULL) {
++    *RespCode = 0xFF;
++  }
++  if (FlagOut != NULL) {
++    *FlagOut = 0xFF;
++  }
++  Utrl = ((UINT64)(*(volatile UINT32 *)(UINTN)(Base + 0x54)) << 32) |
++         (*(volatile UINT32 *)(UINTN)(Base + 0x50));
++  if ((Utrl < 0x80000000ULL) || (Utrl >= 0x100000000ULL) ||
++      ((*(volatile UINT32 *)(UINTN)(Base + 0x60) & 1U) == 0) ||
++      (*(volatile UINT32 *)(UINTN)(Base + 0x58) != 0))
++  {
++    return EFI_NOT_READY;
++  }
++  if (mShellUfsUcd == 0) {
++    mShellUfsUcd = 0xFFFFFFFFULL;
++    St = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, 1, &mShellUfsUcd);
++    if (EFI_ERROR (St)) {
++      mShellUfsUcd = 0;
++      return St;
++    }
++  }
++  ZeroMem ((VOID *)(UINTN)mShellUfsUcd, 4096);
++  U     = (volatile UINT8 *)(UINTN)mShellUfsUcd;
++  U[0]  = 0x16;                  // Query Request UPIU
++  U[3]  = 0x5A;                  // Task tag
++  U[5]  = QueryFunc;             // 0x01 = Standard Read, 0x81 = Standard Write
++  U[12] = Opcode;                // 1=READ_DESC, 5=READ_FLAG, 6=SET_FLAG
++  U[13] = Idn;
++  U[14] = Index;
++  U[15] = 0;
++  U[18] = (UINT8)((DataLen >> 8) & 0xFFU);
++  U[19] = (UINT8)(DataLen & 0xFFU);
++
++  Trd    = (volatile UINT32 *)(UINTN)(Utrl + Slot * 32ULL);
++  Trd[0] = 0x01000000U;          // Int=1, CT=0, DD=0
++  Trd[1] = 0;
++  Trd[2] = 0x0FU;                // OCS invalid until completion
++  Trd[3] = 0;
++  Trd[4] = (UINT32)mShellUfsUcd;
++  Trd[5] = (UINT32)(mShellUfsUcd >> 32);
++  if (DataLen > 0) {
++    Trd[6] = 0x00080020U;        // Resp offset +0x20 (8 dw), len 32 dw (128 B)
++    Trd[7] = 0x00280000U;        // PRDT offset 0x28 dw, len 0
++  } else {
++    Trd[6] = 0x00080010U;        // Resp offset +0x20 (8 dw), len 16 dw (64 B)
++    Trd[7] = 0x00180000U;        // PRDT offset 0x18 dw, len 0
++  }
++  ShellDcCivac ((VOID *)(UINTN)mShellUfsUcd, 4096);
++  ShellDcCivac ((VOID *)Trd, 32);
++
++  Old = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  *(volatile UINT32 *)(UINTN)(Base + 0x58) = (UINT32)(1U << Slot);
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++  for (Spin = 0; Spin < 1000000; Spin++) {
++    if ((*(volatile UINT32 *)(UINTN)(Base + 0x58) & (1U << Slot)) == 0) {
++      break;
++    }
++    gBS->Stall (1);
++  }
++  gBS->RestoreTPL (Old);
++  if (Spin >= 1000000) {
++    *(volatile UINT32 *)(UINTN)(Base + 0x5C) = ~(1U << Slot);
++    return EFI_TIMEOUT;
++  }
++  *(volatile UINT32 *)(UINTN)(Base + 0x64) = (UINT32)(1U << Slot);
++  *(volatile UINT32 *)(UINTN)(Base + 0x20) = 1U;
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++  ShellDcCivac ((VOID *)(UINTN)mShellUfsUcd, 4096);
++  ShellDcCivac ((VOID *)Trd, 32);
++  if (RespCode != NULL) {
++    *RespCode = U[0x26];
++  }
++  if (FlagOut != NULL) {
++    *FlagOut = U[0x20 + 23];
++  }
++  if ((DescOut != NULL) && (DescMax > 0)) {
++    UINTN  k;
++    for (k = 0; k < DescMax; k++) {
++      DescOut[k] = U[0x40 + k];
++    }
++  }
++  return ((Trd[2] & 0xFFU) == 0 && U[0x26] == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
++}
++
++STATIC
++VOID
++ShellUfsArmPowerOnWp (
++  VOID
++  )
++{
++  CONST UINT64  UfsBase = 0x01D84000ULL;
++  UINT8         LunWp[6];
++  UINT8         Resp = 0xFF, Flg = 0xFF;
++  UINT8         Desc[16];
++  UINT8         Lun;
++  EFI_STATUS    St;
++  BOOLEAN       AnyProtected = FALSE;
++
++  for (Lun = 0; Lun < 6; Lun++) {
++    LunWp[Lun] = 0xEE;
++    ZeroMem (Desc, sizeof (Desc));
++    St = ShellUfsQueryRaw (UfsBase, 0x01, 0x01, 0x02, Lun, 45, &Resp, NULL, Desc, sizeof (Desc));
++    if (!EFI_ERROR (St) && (Desc[1] == 0x02)) {
++      LunWp[Lun] = Desc[4];   // bLUWriteProtect: 0=none, 1=power-on WP, 2=permanent WP
++      if ((Lun >= 1) && (Lun <= 4) && (LunWp[Lun] == 1)) {
++        AnyProtected = TRUE;
++      }
++    }
++  }
++  DEBUG ((
++    DEBUG_ERROR,
++    "[UFS-WP] LUN bLUWriteProtect: L0=%u L1=%u L2=%u L3=%u L4=%u L5=%u\n",
++    LunWp[0], LunWp[1], LunWp[2], LunWp[3], LunWp[4], LunWp[5]
++    ));
++
++  St = ShellUfsQueryRaw (UfsBase, 0x01, 0x05, 0x03, 0, 0, &Resp, &Flg, NULL, 0);
++  DEBUG ((DEBUG_ERROR, "[UFS-WP] Pre READ_FLAG fPowerOnWPEn: %r resp=0x%02x flag=%u\n", St, Resp, Flg));
++
++  // Safety guard: ONLY set fPowerOnWPEn when LUN0 is NOT write-protected (0)
++  // and at least one of LUN1..4 is configured for Power-On WP (1).
++  if ((LunWp[0] == 0) && AnyProtected) {
++    St = ShellUfsQueryRaw (UfsBase, 0x81, 0x06, 0x03, 0, 0, &Resp, &Flg, NULL, 0);
++    DEBUG ((DEBUG_ERROR, "[UFS-WP] SET_FLAG fPowerOnWPEn -> %r resp=0x%02x\n", St, Resp));
++    St = ShellUfsQueryRaw (UfsBase, 0x01, 0x05, 0x03, 0, 0, &Resp, &Flg, NULL, 0);
++    DEBUG ((DEBUG_ERROR, "[UFS-WP] Post READ_FLAG fPowerOnWPEn -> %r resp=0x%02x flag=%u\n", St, Resp, Flg));
++  } else {
++    DEBUG ((DEBUG_ERROR, "[UFS-WP] Skip SET_FLAG fPowerOnWPEn (L0=%u anyProt=%u)\n", LunWp[0], AnyProtected ? 1 : 0));
++  }
++}
++
++STATIC EFI_EVENT  mShellUfsEbsEvent = NULL;
++
++#include "Tb710BringUp.h"
++
++STATIC
++VOID
++EFIAPI
++ShellUfsQuiesceOnEbs (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  CONST UINT64  UfsBase = 0x01D84000ULL;
++
++  // dbg100: UFSDxe leaves UFSHC.IE = 0x00070EF5 (bit 10 UCCE = 1).
++  // Windows storufs.sys HwFindAdapter (on QCOM HW >= 4.0) calls
++  // UfsQueryLinkCapabilities() before HwInterrupt is connected and before
++  // HCE reset; UfsPollInterruptStatus() masks IS with (IS & ~IE), so UCCE=1
++  // causes all 5 DME_GETs to timeout (~166s) and leaves HsModeEnabled=0
++  // (stuck in PWM-G1 ~805 KB/s). Clear IE=0 and W1C IS at ExitBootServices.
++  *(volatile UINT32 *)(UINTN)(UfsBase + 0x24) = 0x00000000U;
++  *(volatile UINT32 *)(UINTN)(UfsBase + 0x20) = 0xFFFFFFFFU;
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++}
++
+ /**
+   Function to start monitoring for CTRL-S using SimpleTextInputEx.  This
+   feature's enabled state was not known when the shell initially launched.
+@@ -356,14 +645,140 @@ UefiMain (
+   EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *OldConIn;
+   SPLIT_LIST                      *Split;
+ 
++  DEBUG ((DEBUG_ERROR, "[SHELL-DBG] UefiMain enter (SupportLevel=%d)\n", PcdGet8 (PcdShellSupportLevel)));
++
+   if (PcdGet8 (PcdShellSupportLevel) > 3) {
+     return (EFI_UNSUPPORTED);
+   }
+ 
++  //
++  // dbg101-quiet: silently chainload Windows Boot Manager BEFORE ClearScreen/
++  // EnableCursor/banner so the centered BGRT boot logo stays untouched on screen.
++  // Falls through to the interactive UEFI Shell only if bootmgfw.efi fails.
++  //
++  {
++    EFI_HANDLE                *FsHandles = NULL;
++    UINTN                     FsCount = 0;
++    EFI_HANDLE                WinHandle = NULL;
++    UINTN                     Idx;
++    EFI_DEVICE_PATH_PROTOCOL  *WinDp = NULL;
++    EFI_HANDLE                BootHandle = NULL;
++    EFI_STATUS                BootStatus;
++    UINTN                     ExitDataSize = 0;
++    CHAR16                    *ExitData = NULL;
++
++    gBS->SetWatchdogTimer (0, 0, 0, NULL);
++    EfiBootManagerConnectAll ();
++
++    if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &FsCount, &FsHandles))) {
++      for (Idx = 0; Idx < FsCount; Idx++) {
++        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Sfs = NULL;
++        EFI_FILE_PROTOCOL                *Root = NULL;
++        EFI_FILE_PROTOCOL                *Probe = NULL;
++        BOOLEAN                          HasWin = FALSE;
++        BOOLEAN                          HasBcd = FALSE;
++        BOOLEAN                          HasWim = FALSE;
++        BOOLEAN                          IsArchRoot = FALSE;
++
++        if (!EFI_ERROR (gBS->HandleProtocol (FsHandles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs)) &&
++            !EFI_ERROR (Sfs->OpenVolume (Sfs, &Root)))
++        {
++          if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\loader\\loader.conf", EFI_FILE_MODE_READ, 0))) {
++            IsArchRoot = TRUE;
++            Probe->Close (Probe);
++          }
++          if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi", EFI_FILE_MODE_READ, 0))) {
++            HasWin = TRUE;
++            Probe->Close (Probe);
++          }
++          if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\EFI\\Microsoft\\Boot\\BCD", EFI_FILE_MODE_READ, 0))) {
++            HasBcd = TRUE;
++            Probe->Close (Probe);
++          }
++          if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\Boot\\boot.wim", EFI_FILE_MODE_READ, 0))) {
++            HasWim = TRUE;
++            Probe->Close (Probe);
++          }
++          Root->Close (Root);
++        }
++        if (HasWin && !IsArchRoot && (WinHandle == NULL)) {
++          WinHandle = FsHandles[Idx];
++        }
++        if (HasWin && !IsArchRoot && HasBcd && HasWim) {
++          WinHandle = FsHandles[Idx];
++        }
++      }
++      if (FsHandles != NULL) {
++        FreePool (FsHandles);
++      }
++    }
++
++    if (WinHandle != NULL) {
++      WinDp = FileDevicePath (WinHandle, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
++      if (WinDp != NULL) {
++        // dbg94: Boot FULL_ADSP via Qualcomm PILDxe for native 5V OTG VBUS / USB-C Hub.
++        {
++          typedef EFI_STATUS (EFIAPI *QCOM_PIL_PROCESS_FN) (CONST CHAR16 *Name);
++          STATIC EFI_GUID  PilGuid = { 0x1F4F1DA3, 0x4D8D, 0x4894, { 0xBA, 0x2A, 0x13, 0xD3, 0x20, 0x7F, 0x97, 0x39 } };
++          UINT64           *PilProto = NULL;
++          EFI_STATUS       PilSt;
++
++          ShellLogPm8550bUsbState ("Pre-PIL", L"Pre-PIL");
++          PilSt = gBS->LocateProtocol (&PilGuid, NULL, (VOID **)&PilProto);
++          DEBUG ((DEBUG_ERROR, "[PIL-DBG] LocateProtocol(PIL)=%r P=%p\n", PilSt, PilProto));
++          if (!EFI_ERROR (PilSt) && (PilProto != NULL) && (PilProto[1] != 0)) {
++            PilSt = ((QCOM_PIL_PROCESS_FN)(UINTN)PilProto[1]) (L"FULL_ADSP");
++            DEBUG ((DEBUG_ERROR, "[PIL-DBG] ProcessPilImage(FULL_ADSP) -> %r\n", PilSt));
++            if (!EFI_ERROR (PilSt)) {
++              gBS->Stall (3000000);
++            }
++          }
++          ShellLogPm8550bUsbState ("Post-PIL", L"Post-PIL");
++        }
++
++        // dbg95: arm hardware fPowerOnWPEn on LUN1..4 before handing off UFS0.
++        ShellUfsArmPowerOnWp ();
++        ZeroMem ((VOID *)(UINTN)0x980009000ULL, 4096);
++        ShellDcCivac ((VOID *)(UINTN)0x980009000ULL, 4096);
++
++        // dbg100: clear UFSHC.IE and IS at ExitBootServices so storufs.sys transitions to HS mode.
++        {
++          UINT32      PreIe = *(volatile UINT32 *)(UINTN)0x01D84024ULL;
++          EFI_STATUS  EbsSt = gBS->CreateEvent (
++                                     EVT_SIGNAL_EXIT_BOOT_SERVICES,
++                                     TPL_CALLBACK,
++                                     ShellUfsQuiesceOnEbs,
++                                     NULL,
++                                     &mShellUfsEbsEvent
++                                     );
++          DEBUG ((DEBUG_ERROR, "[UFS-EBS] CreateEvent(EBS): %r pre-IE=0x%08x\n", EbsSt, PreIe));
++        }
++
++        // dbg102: bring up GENI SE4 SPI + SMMU 0xA3 for NT36532 touch, and run
++        // optional flag-gated PCIe0 / WCN7850 bring-up (\PCIE_PROBE.TXT / \PCIE_KEEP.TXT).
++        TbTouchBringUp (WinHandle);
++        TbPcie0BringUp (WinHandle);
++
++        BootStatus = gBS->LoadImage (TRUE, gImageHandle, WinDp, NULL, 0, &BootHandle);
++        DEBUG ((DEBUG_ERROR, "[SHELL-QUIET] LoadImage=%r\n", BootStatus));
++        if (!EFI_ERROR (BootStatus) && (BootHandle != NULL)) {
++          BootStatus = gBS->StartImage (BootHandle, &ExitDataSize, &ExitData);
++          DEBUG ((DEBUG_ERROR, "[SHELL-QUIET] StartImage returned %r\n", BootStatus));
++        }
++        if (mShellUfsEbsEvent != NULL) {
++          gBS->CloseEvent (mShellUfsEbsEvent);
++          mShellUfsEbsEvent = NULL;
++        }
++        FreePool (WinDp);
++      }
++    }
++  }
++
+   //
+   // Clear the screen
+   //
+   Status = gST->ConOut->ClearScreen (gST->ConOut);
++  DEBUG ((DEBUG_ERROR, "[SHELL-DBG] ClearScreen Status=%r\n", Status));
+   if (EFI_ERROR (Status)) {
+     return (Status);
+   }
+@@ -540,11 +955,497 @@ UefiMain (
+     }
+ 
+     //
+-    // Display the mapping
++    // Display compact FS + ACPI 2.0 summary on screen (dbg69: Step 4 Ext4Dxe + WinPE chainload)
+     //
+     if ((PcdGet8 (PcdShellSupportLevel) >= 2) && !ShellInfoObject.ShellInitSettings.BitUnion.Bits.NoMap) {
+-      Status = RunCommand (L"map");
+-      ASSERT_EFI_ERROR (Status);
++      DEBUG ((DEBUG_ERROR, "[SHELL-DBG] dbg69 compact FS + ACPI summary + WinPE chainload\n"));
++      Status = EFI_SUCCESS;
++      {
++        EFI_HANDLE  *FsHandles = NULL;
++        UINTN       FsCount = 0;
++        EFI_HANDLE  *BlkHandles = NULL;
++        UINTN       BlkCount = 0;
++        EFI_HANDLE  WinHandle = NULL;
++        UINTN       Idx;
++        EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp = NULL;
++
++        //
++        // dbg71: make sure every storage controller is connected before probing.
++        // Without this the Shell (booted as an FV image) can see SimpleFS=0 and
++        // never find \EFI\Microsoft\Boot\bootmgfw.efi.
++        //
++        EfiBootManagerConnectAll ();
++
++        //
++        // dbg75: dump the REAL memory map bootmgfw will see.
++        //
++        // bootmgfw aborted with 0xc0000017 ("not enough memory available to
++        // create a ramdisk device"). We need to know whether the failure is a
++        // *total* shortage or a *contiguity* shortage, so measure both:
++        // sum of all EfiConventionalMemory, and the largest single contiguous
++        // Conventional run (adjacent descriptors merged).
++        //
++        {
++          UINTN                    MapSize  = 0;
++          UINTN                    MapKey   = 0;
++          UINTN                    DescSize = 0;
++          UINT32                   DescVer  = 0;
++          EFI_MEMORY_DESCRIPTOR    *Map     = NULL;
++          UINT8                    *Cursor;
++          UINT64                   TotalConv = 0;
++          UINT64                   BestRun   = 0;
++          UINT64                   CurRun    = 0;
++          UINT64                   CurStart  = 0;
++          UINT64                   BestStart = 0;
++          UINT64                   PrevEnd   = 0;
++
++          gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
++          MapSize += 8 * DescSize;
++          Map = AllocatePool (MapSize);
++          if ((Map != NULL) &&
++              !EFI_ERROR (gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSize, &DescVer)))
++          {
++            for (Cursor = (UINT8 *)Map; Cursor < (UINT8 *)Map + MapSize; Cursor += DescSize) {
++              EFI_MEMORY_DESCRIPTOR  *D = (EFI_MEMORY_DESCRIPTOR *)Cursor;
++              UINT64                 Base;
++              UINT64                 End;
++
++              if (D->NumberOfPages == 0) {
++                continue;
++              }
++              if (D->Type != EfiConventionalMemory) {
++                continue;
++              }
++              Base = D->PhysicalStart;
++              End  = Base + (D->NumberOfPages << EFI_PAGE_SHIFT);
++              TotalConv += (End - Base);
++
++              if (CurRun != 0 && Base == PrevEnd) {
++                CurRun += (End - Base);
++              } else {
++                CurRun   = (End - Base);
++                CurStart = Base;
++              }
++              PrevEnd = End;
++              if (CurRun > BestRun) {
++                BestRun   = CurRun;
++                BestStart = CurStart;
++              }
++            }
++            Print (L"[TB710FU dbg75] Conv total=%lu MiB  best contiguous=%lu MiB @0x%lx\n",
++                   (UINT32)(TotalConv >> 20), (UINT32)(BestRun >> 20), BestStart);
++            DEBUG ((DEBUG_ERROR, "[MEM-DBG] conv_total=%lu MiB best_run=%lu MiB @0x%lx desc=%u\n",
++                    (UINT32)(TotalConv >> 20), (UINT32)(BestRun >> 20), BestStart, (UINT32)DescSize));
++
++            // top-level breakdown by type, to see who eats the RAM
++            {
++              UINT64 ByType[16] = {0};
++              for (Cursor = (UINT8 *)Map; Cursor < (UINT8 *)Map + MapSize; Cursor += DescSize) {
++                EFI_MEMORY_DESCRIPTOR  *D = (EFI_MEMORY_DESCRIPTOR *)Cursor;
++                UINT32                 T  = (UINT32)D->Type;
++                if (T < 16) {
++                  ByType[T] += (D->NumberOfPages << EFI_PAGE_SHIFT);
++                }
++              }
++              Print (L"[TB710FU dbg75] by type (MiB): conv=%lu ldrCode=%lu ldrData=%lu bsCode=%lu bsData=%lu rtCode=%lu rtData=%lu acpi=%lu mmio=%lu\n",
++                     (UINT32)(ByType[EfiConventionalMemory] >> 20),
++                     (UINT32)(ByType[EfiLoaderCode] >> 20),
++                     (UINT32)(ByType[EfiLoaderData] >> 20),
++                     (UINT32)(ByType[EfiBootServicesCode] >> 20),
++                     (UINT32)(ByType[EfiBootServicesData] >> 20),
++                     (UINT32)(ByType[EfiRuntimeServicesCode] >> 20),
++                     (UINT32)(ByType[EfiRuntimeServicesData] >> 20),
++                     (UINT32)(ByType[EfiACPIReclaimMemory] >> 20),
++                     (UINT32)(ByType[EfiMemoryMappedIO] >> 20));
++            }
++            FreePool (Map);
++          }
++        }
++
++        if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &BlkCount, &BlkHandles))) {
++          if (BlkHandles != NULL) {
++            FreePool (BlkHandles);
++          }
++        }
++        if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &FsCount, &FsHandles))) {
++          DEBUG ((DEBUG_ERROR, "[SHELL-DBG] BlockIo=%u SimpleFS=%u\n", (UINT32)BlkCount, (UINT32)FsCount));
++          Print (L"\n[TB710FU dbg69] BlockIo=%u  SimpleFS=%u\n", (UINT32)BlkCount, (UINT32)FsCount);
++          for (Idx = 0; Idx < FsCount; Idx++) {
++            EFI_DEVICE_PATH_PROTOCOL         *Dp = DevicePathFromHandle (FsHandles[Idx]);
++            CONST CHAR16                     *MapName = (Dp != NULL) ? gEfiShellProtocol->GetMapFromDevicePath (&Dp) : NULL;
++            EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Sfs = NULL;
++            EFI_FILE_PROTOCOL                *Root = NULL;
++            EFI_FILE_PROTOCOL                *Probe = NULL;
++            BOOLEAN                          HasWin = FALSE;
++            BOOLEAN                          HasBcd = FALSE;
++            BOOLEAN                          HasWim = FALSE;
++            BOOLEAN                          HasBoot = FALSE;
++            BOOLEAN                          IsArchRoot = FALSE;
++
++            if (!EFI_ERROR (gBS->HandleProtocol (FsHandles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs)) &&
++                !EFI_ERROR (Sfs->OpenVolume (Sfs, &Root))) {
++              //
++              // dbg72: identify the Arch/ext4 rootfs so we do NOT hand
++              // bootmgfw.efi a volume it cannot read (it has no ext4 driver).
++              //
++              if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\loader\\loader.conf", EFI_FILE_MODE_READ, 0))) {
++                IsArchRoot = TRUE;
++                Probe->Close (Probe);
++              }
++              if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi", EFI_FILE_MODE_READ, 0))) {
++                HasWin = TRUE;
++                Probe->Close (Probe);
++              }
++              if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\EFI\\Microsoft\\Boot\\BCD", EFI_FILE_MODE_READ, 0))) {
++                HasBcd = TRUE;
++                Probe->Close (Probe);
++              }
++              if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\Boot\\boot.wim", EFI_FILE_MODE_READ, 0))) {
++                HasWim = TRUE;
++                Probe->Close (Probe);
++              }
++              if (!EFI_ERROR (Root->Open (Root, &Probe, L"\\EFI\\BOOT\\BOOTAA64.EFI", EFI_FILE_MODE_READ, 0))) {
++                HasBoot = TRUE;
++                Probe->Close (Probe);
++              }
++              Root->Close (Root);
++            }
++            //
++            // dbg72: only accept a volume Windows can actually read, and prefer
++            // one that also carries BCD + boot.wim so the chainload is coherent.
++            //
++            if (HasWin && !IsArchRoot && (WinHandle == NULL)) {
++              WinHandle = FsHandles[Idx];
++            }
++            if (HasWin && !IsArchRoot && HasBcd && HasWim) {
++              WinHandle = FsHandles[Idx];
++            }
++            DEBUG ((DEBUG_ERROR, "[SHELL-DBG]   FS[%u]: map=%s win=%u bcd=%u wim=%u boot=%u arch=%u\n",
++                    (UINT32)Idx, (MapName != NULL) ? MapName : L"<null>",
++                    HasWin ? 1 : 0, HasBcd ? 1 : 0, HasWim ? 1 : 0, HasBoot ? 1 : 0, IsArchRoot ? 1 : 0));
++            Print (L"  FS[%u]: %s%s%s%s%s%s\n",
++                   (UINT32)Idx,
++                   (MapName != NULL) ? MapName : L"<null>",
++                   HasWin ? L" [bootmgfw]" : L"",
++                   HasBcd ? L" [BCD]" : L"",
++                   HasWim ? L" [boot.wim]" : L"",
++                   HasBoot ? L" [BOOTAA64]" : L"",
++                   IsArchRoot ? L" [arch-rootfs:skip]" : L"");
++          }
++          if (FsHandles != NULL) {
++            FreePool (FsHandles);
++          }
++        } else {
++          DEBUG ((DEBUG_ERROR, "[SHELL-DBG] BlockIo=%u SimpleFS=0\n", (UINT32)BlkCount));
++          Print (L"\n[TB710FU dbg69] BlockIo=%u  SimpleFS=0\n", (UINT32)BlkCount);
++        }
++
++        //
++        // Verify installed ACPI 2.0 tables (XSDT -> FACP/X_DSDT, APIC, GTDT, ...)
++        //
++        if (!EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi20TableGuid, (VOID **)&Rsdp)) && (Rsdp != NULL)) {
++          EFI_ACPI_DESCRIPTION_HEADER  *Xsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Rsdp->XsdtAddress;
++          UINTN                        NumEntries = 0;
++          UINT64                       *Entries = NULL;
++
++          if ((Xsdt != NULL) && (Xsdt->Length >= sizeof (EFI_ACPI_DESCRIPTION_HEADER))) {
++            NumEntries = (Xsdt->Length - sizeof (EFI_ACPI_DESCRIPTION_HEADER)) / sizeof (UINT64);
++            Entries    = (UINT64 *)(Xsdt + 1);
++          }
++          DEBUG ((DEBUG_ERROR, "[ACPI-DBG] RSDP=0x%lx XSDT=0x%lx entries=%u\n",
++                  (UINT64)(UINTN)Rsdp, (UINT64)(UINTN)Xsdt, (UINT32)NumEntries));
++          Print (L"[ACPI 2.0] RSDP=0x%lx XSDT=0x%lx tables=%u\n",
++                 (UINT64)(UINTN)Rsdp, (UINT64)(UINTN)Xsdt, (UINT32)NumEntries);
++
++          for (Idx = 0; Idx < NumEntries; Idx++) {
++            EFI_ACPI_DESCRIPTION_HEADER  *Hdr = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Entries[Idx];
++            UINT8                        Sum = 0;
++            UINT32                       B;
++            CHAR16                       Sig[5];
++
++            if (Hdr == NULL) {
++              continue;
++            }
++            for (B = 0; B < Hdr->Length; B++) {
++              Sum = (UINT8)(Sum + ((UINT8 *)Hdr)[B]);
++            }
++            Sig[0] = (CHAR16)((Hdr->Signature >> 0) & 0xFF);
++            Sig[1] = (CHAR16)((Hdr->Signature >> 8) & 0xFF);
++            Sig[2] = (CHAR16)((Hdr->Signature >> 16) & 0xFF);
++            Sig[3] = (CHAR16)((Hdr->Signature >> 24) & 0xFF);
++            Sig[4] = L'\0';
++
++            Print (L"  %s len=%u rev=%u csum=%s", Sig, Hdr->Length, Hdr->Revision, (Sum == 0) ? L"OK" : L"BAD");
++            DEBUG ((DEBUG_ERROR, "[ACPI-DBG]   %s len=%u rev=%u csum=%u\n", Sig, Hdr->Length, Hdr->Revision, Sum));
++
++            if (Hdr->Signature == EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE) {
++              EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE  *Fadt = (EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE *)Hdr;
++              EFI_ACPI_DESCRIPTION_HEADER                *Dsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Fadt->XDsdt;
++              UINT8                                      DSum = 0xFF;
++              if (Dsdt != NULL) {
++                DSum = 0;
++                for (B = 0; B < Dsdt->Length; B++) {
++                  DSum = (UINT8)(DSum + ((UINT8 *)Dsdt)[B]);
++                }
++              }
++              Print (L" PM=%u fl=0x%x XDsdt=0x%lx(len=%u,%s)",
++                     Fadt->PreferredPmProfile, Fadt->Flags, Fadt->XDsdt,
++                     (Dsdt != NULL) ? Dsdt->Length : 0, (DSum == 0) ? L"OK" : L"BAD");
++              DEBUG ((DEBUG_ERROR, "[ACPI-DBG]     FACP PM=%u fl=0x%x XDsdt=0x%lx DSDT_len=%u csum=%u\n",
++                      Fadt->PreferredPmProfile, Fadt->Flags, Fadt->XDsdt, (Dsdt != NULL) ? Dsdt->Length : 0, DSum));
++            } else if (Hdr->Signature == EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE) {
++              UINT8   *Ptr = (UINT8 *)Hdr + sizeof (EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER);
++              UINT8   *End = (UINT8 *)Hdr + Hdr->Length;
++              UINT32  Gicc = 0, Gicd = 0, Gicr = 0, Its = 0;
++              while (Ptr + 2 <= End && Ptr[1] >= 2 && Ptr + Ptr[1] <= End) {
++                if (Ptr[0] == 0x0B) { Gicc++; }
++                else if (Ptr[0] == 0x0C) { Gicd++; }
++                else if (Ptr[0] == 0x0E) { Gicr++; }
++                else if (Ptr[0] == 0x0F) { Its++; }
++                Ptr += Ptr[1];
++              }
++              Print (L" GICC=%u GICD=%u GICR=%u ITS=%u", Gicc, Gicd, Gicr, Its);
++              DEBUG ((DEBUG_ERROR, "[ACPI-DBG]     APIC GICC=%u GICD=%u GICR=%u ITS=%u\n", Gicc, Gicd, Gicr, Its));
++            } else if (Hdr->Signature == EFI_ACPI_6_3_GENERIC_TIMER_DESCRIPTION_TABLE_SIGNATURE) {
++              UINT64  CntBlk = 0, CntRead = 0;
++              if (Hdr->Length >= 52) {
++                CopyMem (&CntBlk, (UINT8 *)Hdr + 36, sizeof (UINT64));
++                CopyMem (&CntRead, (UINT8 *)Hdr + 44, sizeof (UINT64));
++              }
++              Print (L" Cnt=0x%lx Read=0x%lx", CntBlk, CntRead);
++              DEBUG ((DEBUG_ERROR, "[ACPI-DBG]     GTDT Cnt=0x%lx Read=0x%lx\n", CntBlk, CntRead));
++            }
++            Print (L"\n");
++          }
++        } else {
++          DEBUG ((DEBUG_ERROR, "[ACPI-DBG] gEfiAcpi20TableGuid NOT FOUND!\n"));
++          Print (L"[ACPI 2.0] NOT FOUND!\n");
++        }
++
++        //
++        // dbg69: Auto-chainload Windows Boot Manager (WinPE) if found on Ext4/FAT
++        //
++        if (WinHandle != NULL) {
++          BOOLEAN                   Aborted = FALSE;
++          UINTN                     Tick;
++          EFI_INPUT_KEY             Key;
++          EFI_DEVICE_PATH_PROTOCOL  *WinDp = NULL;
++          EFI_HANDLE                BootHandle = NULL;
++          EFI_STATUS                BootStatus;
++          UINTN                     ExitDataSize = 0;
++          CHAR16                    *ExitData = NULL;
++
++          Print (L"\n[TB710FU dbg72] Found \\EFI\\Microsoft\\Boot\\bootmgfw.efi -> launching in 5s (press key for Shell)...\n");
++          DEBUG ((DEBUG_ERROR, "[SHELL-DBG] Found bootmgfw.efi -> 5s countdown\n"));
++          for (Tick = 0; Tick < 50; Tick++) {
++            gBS->Stall (100000);
++            if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++              Aborted = TRUE;
++              break;
++            }
++          }
++          if (Aborted) {
++            Print (L"[TB710FU dbg69] Key pressed, staying in UEFI Shell.\n");
++          } else {
++            WinDp = FileDevicePath (WinHandle, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
++            if (WinDp == NULL) {
++              Print (L"[TB710FU dbg69] FileDevicePath failed!\n");
++              DEBUG ((DEBUG_ERROR, "[SHELL-DBG] FileDevicePath failed\n"));
++            } else {
++              //
++              // dbg77: print the EXACT device path handed to bootmgfw. Upstream
++              // SM8250 ports report 0xED when the chainload DP is only
++              // File(...)/End and lacks the HD(...) media node, which makes
++              // BCD's "device ramdisk=[boot]..." alias resolve to nothing.
++              //
++              {
++                CHAR16 *WinDpText = ConvertDevicePathToText (WinDp, TRUE, TRUE);
++                Print (L"[TB710FU dbg77] WinDp=%s\n", (WinDpText != NULL) ? WinDpText : L"<null>");
++                DEBUG ((DEBUG_ERROR, "[SHELL-DBG] WinDp=%s\n", (WinDpText != NULL) ? WinDpText : L"<null>"));
++                if (WinDpText != NULL) {
++                  FreePool (WinDpText);
++                }
++              }
++              //
++              // dbg80: persist the REAL memory map to the Windows volume.
++              //
++              // Everything this app prints goes to ConOut, but after `booti`
++              // the USB gadget re-enumerates and the host-side ACM node is
++              // gone, so nothing below reaches the serial log. Dumping the
++              // map into \TBMEMMAP.TXT (FAT32 WOA volume) gives us a channel
++              // that survives the run: read it back from Arch over SSH.
++              //
++              {
++                EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *DumpSfs  = NULL;
++                EFI_FILE_PROTOCOL                *DumpRoot = NULL;
++                EFI_FILE_PROTOCOL                *DumpFile = NULL;
++
++                if (!EFI_ERROR (gBS->HandleProtocol (WinHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&DumpSfs)) &&
++                    !EFI_ERROR (DumpSfs->OpenVolume (DumpSfs, &DumpRoot)))
++                {
++                  if (!EFI_ERROR (DumpRoot->Open (DumpRoot, &DumpFile, L"\\TBMEMMAP.TXT",
++                                                  EFI_FILE_MODE_CREATE | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ, 0)))
++                  {
++                    UINTN                  MSize    = 0;
++                    UINTN                  MKey     = 0;
++                    UINTN                  DSize    = 0;
++                    UINT32                 DVer     = 0;
++                    EFI_MEMORY_DESCRIPTOR  *MMap    = NULL;
++                    UINTN                  BufLen   = 256 * 1024;
++                    CHAR8                  *ABuf    = AllocatePool (BufLen);
++                    UINTN                  Off      = 0;
++                    UINT32                 Entries  = 0;
++                    UINT64                 TotConv  = 0;
++                    UINT64                 Best     = 0;
++                    UINT64                 Cur      = 0;
++                    UINT64                 CurStart = 0;
++                    UINT64                 BestBase = 0;
++                    UINT64                 PrevEnd  = 0;
++
++                    gBS->GetMemoryMap (&MSize, NULL, &MKey, &DSize, &DVer);
++                    MSize += 16 * DSize;
++                    MMap   = AllocatePool (MSize);
++                    if ((ABuf != NULL) && (MMap != NULL) &&
++                        !EFI_ERROR (gBS->GetMemoryMap (&MSize, MMap, &MKey, &DSize, &DVer)))
++                    {
++                      Off += AsciiSPrint (
++                               ABuf + Off, BufLen - Off,
++                               "TB710FU dbg80 memory map handed to bootmgfw\r\n"
++                               "desc_size=%u version=%u map_key=0x%lx\r\n"
++                               "idx type base             pages       end              attr\r\n",
++                               (UINT32)DSize, (UINT32)DVer, (UINT64)MKey);
++
++                      {
++                        UINT8  *C;
++                        for (C = (UINT8 *)MMap; C < (UINT8 *)MMap + MSize; C += DSize) {
++                          EFI_MEMORY_DESCRIPTOR  *D = (EFI_MEMORY_DESCRIPTOR *)C;
++                          UINT64                 Base;
++                          UINT64                 End;
++
++                          if (D->NumberOfPages == 0) {
++                            continue;
++                          }
++                          Base = D->PhysicalStart;
++                          End  = Base + ((UINT64)D->NumberOfPages << EFI_PAGE_SHIFT);
++                          if (Off + 256 < BufLen) {
++                            Off += AsciiSPrint (ABuf + Off, BufLen - Off,
++                                                "%u %u 0x%lx 0x%lx 0x%lx 0x%lx\r\n",
++                                                Entries, (UINT32)D->Type, Base,
++                                                (UINT64)D->NumberOfPages, End,
++                                                (UINT64)D->Attribute);
++                          }
++                          Entries++;
++                          if (D->Type == EfiConventionalMemory) {
++                            TotConv += (End - Base);
++                            if ((Cur != 0) && (Base == PrevEnd)) {
++                              Cur += (End - Base);
++                            } else {
++                              Cur      = (End - Base);
++                              CurStart = Base;
++                            }
++                            PrevEnd = End;
++                            if (Cur > Best) {
++                              Best     = Cur;
++                              BestBase = CurStart;
++                            }
++                          }
++                        }
++                      }
++                      Off += AsciiSPrint (ABuf + Off, BufLen - Off,
++                                          "entries=%u conv_total=%lu MiB conv_best_run=%lu MiB @0x%lx\r\n",
++                                          Entries, (UINT64)(TotConv >> 20),
++                                          (UINT64)(Best >> 20), BestBase);
++                      DumpFile->Write (DumpFile, &Off, ABuf);
++                      Print (L"[TB710FU dbg80] memmap dumped: entries=%u conv=%lu MiB best=%lu MiB @0x%lx\n",
++                             Entries, (UINT64)(TotConv >> 20), (UINT64)(Best >> 20), BestBase);
++                    }
++                    if (MMap != NULL) {
++                      FreePool (MMap);
++                    }
++                    if (ABuf != NULL) {
++                      FreePool (ABuf);
++                    }
++                    DumpFile->Close (DumpFile);
++                  }
++                  DumpRoot->Close (DumpRoot);
++                }
++              }
++              //
++              // dbg94: Boot FULL_ADSP (EE3) via Qualcomm PILDxe (with VcsDxe + ICBDxe)
++              // so ADSP's charger/Type-C firmware releases PM8550B 0x2B44 (EN_SNK_ONLY -> DRP)
++              // and enables native bus-powered 5V OTG VBUS when a USB-C Hub is attached.
++              //
++              {
++                typedef EFI_STATUS (EFIAPI *QCOM_PIL_PROCESS_FN) (CONST CHAR16 *Name);
++                STATIC EFI_GUID  PilGuid = { 0x1F4F1DA3, 0x4D8D, 0x4894, { 0xBA, 0x2A, 0x13, 0xD3, 0x20, 0x7F, 0x97, 0x39 } };
++                UINT64           *PilProto = NULL;
++                EFI_STATUS       PilSt;
++
++                ShellLogPm8550bUsbState ("Pre-PIL", L"Pre-PIL");
++                PilSt = gBS->LocateProtocol (&PilGuid, NULL, (VOID **)&PilProto);
++                Print (L"[TB710FU dbg94] LocateProtocol(PIL)=%r P=%p\n", PilSt, PilProto);
++                DEBUG ((DEBUG_ERROR, "[PIL-DBG] LocateProtocol(PIL)=%r P=%p rev=0x%lx fn1=%p\n",
++                        PilSt, PilProto, (PilProto != NULL) ? PilProto[0] : 0, (PilProto != NULL) ? (VOID *)(UINTN)PilProto[1] : NULL));
++                if (!EFI_ERROR (PilSt) && (PilProto != NULL) && (PilProto[1] != 0)) {
++                  Print (L"[TB710FU dbg94] ProcessPilImage(FULL_ADSP)...\n");
++                  DEBUG ((DEBUG_ERROR, "[PIL-DBG] Calling ProcessPilImage(FULL_ADSP)\n"));
++                  PilSt = ((QCOM_PIL_PROCESS_FN)(UINTN)PilProto[1]) (L"FULL_ADSP");
++                  Print (L"[TB710FU dbg94] ProcessPilImage(FULL_ADSP) -> %r (0x%lx)\n", PilSt, (UINT64)PilSt);
++                  DEBUG ((DEBUG_ERROR, "[PIL-DBG] ProcessPilImage(FULL_ADSP) -> %r (0x%lx)\n", PilSt, (UINT64)PilSt));
++                  if (!EFI_ERROR (PilSt)) {
++                    // Give ADSP ~3.0s to bring up charger/Type-C state machine
++                    gBS->Stall (3000000);
++                  }
++                }
++                ShellLogPm8550bUsbState ("Post-PIL", L"Post-PIL");
++                {
++                  UINT32  Gctl = *(volatile UINT32 *)(UINTN)0x0A60C110ULL;
++                  UINT32  P1   = *(volatile UINT32 *)(UINTN)0x0A600420ULL;
++                  Print (L"[TB710FU dbg94] Post-PIL USB: GCTL=0x%08x P1=0x%08x\n", Gctl, P1);
++                  DEBUG ((DEBUG_ERROR, "[PIL-DBG] Post-PIL USB: GCTL=0x%08x P1=0x%08x\n", Gctl, P1));
++                }
++              }
++              // dbg95: verify per-LUN UFS write-protect descriptors and arm hardware
++              // fPowerOnWPEn on LUN1..4 before handing off UFS0 (QCOM24A5) to Windows.
++              ShellUfsArmPowerOnWp ();
++              ZeroMem ((VOID *)(UINTN)0x980009000ULL, 4096);
++              ShellDcCivac ((VOID *)(UINTN)0x980009000ULL, 4096);
++              {
++                UINT32      PreIe = *(volatile UINT32 *)(UINTN)0x01D84024ULL;
++                EFI_STATUS  EbsSt = gBS->CreateEvent (
++                                           EVT_SIGNAL_EXIT_BOOT_SERVICES,
++                                           TPL_CALLBACK,
++                                           ShellUfsQuiesceOnEbs,
++                                           NULL,
++                                           &mShellUfsEbsEvent
++                                           );
++                Print (L"[TB710FU dbg100] UFS IE=0 EBS hook: %r (pre-IE=0x%08x)\n", EbsSt, PreIe);
++                DEBUG ((DEBUG_ERROR, "[UFS-EBS] CreateEvent(EBS): %r pre-IE=0x%08x\n", EbsSt, PreIe));
++              }
++              Print (L"[TB710FU dbg69] LoadImage(bootmgfw.efi)...\n");
++              DEBUG ((DEBUG_ERROR, "[SHELL-DBG] Calling LoadImage(bootmgfw.efi)\n"));
++              BootStatus = gBS->LoadImage (TRUE, gImageHandle, WinDp, NULL, 0, &BootHandle);
++              Print (L"[TB710FU dbg69] LoadImage=%r\n", BootStatus);
++              DEBUG ((DEBUG_ERROR, "[SHELL-DBG] LoadImage=%r\n", BootStatus));
++              if (!EFI_ERROR (BootStatus) && (BootHandle != NULL)) {
++                Print (L"[TB710FU dbg69] StartImage(bootmgfw.efi)...\n");
++                DEBUG ((DEBUG_ERROR, "[SHELL-DBG] Calling StartImage(bootmgfw.efi)\n"));
++                BootStatus = gBS->StartImage (BootHandle, &ExitDataSize, &ExitData);
++                Print (L"[TB710FU dbg69] StartImage returned %r\n", BootStatus);
++                DEBUG ((DEBUG_ERROR, "[SHELL-DBG] StartImage returned %r\n", BootStatus));
++              }
++              if (mShellUfsEbsEvent != NULL) {
++                gBS->CloseEvent (mShellUfsEbsEvent);
++                mShellUfsEbsEvent = NULL;
++              }
++              FreePool (WinDp);
++            }
++          }
++        } else {
++          Print (L"\n[TB710FU dbg69] bootmgfw.efi NOT found on any FS, staying in Shell.\n");
++          DEBUG ((DEBUG_ERROR, "[SHELL-DBG] bootmgfw.efi NOT found on any FS\n"));
++        }
++      }
+     }
+ 
+     //
+@@ -612,15 +1513,17 @@ UefiMain (
+ 
+       if (!EFI_ERROR (Status) && (PcdGet8 (PcdShellSupportLevel) >= 1)) {
+         //
+-        // process the startup script or launch the called app.
++        // dbg46: skip DoStartupScript (5s countdown & startup.nsh scan) to isolate 900e watchdog reset
+         //
+-        Status = DoStartupScript (ShellInfoObject.ImageDevPath, ShellInfoObject.FileDevPath);
++        DEBUG ((DEBUG_ERROR, "[SHELL-DBG] skipping DoStartupScript (dbg46)\n"));
++        Status = EFI_SUCCESS;
+       }
+ 
+       if (!ShellInfoObject.ShellInitSettings.BitUnion.Bits.Exit && !ShellCommandGetExit () && ((PcdGet8 (PcdShellSupportLevel) >= 3) || PcdGetBool (PcdShellForceConsole)) && !EFI_ERROR (Status) && !ShellInfoObject.ShellInitSettings.BitUnion.Bits.NoConsoleIn) {
+         //
+         // begin the UI waiting loop
+         //
++        DEBUG ((DEBUG_ERROR, "[SHELL-DBG] entering DoShellPrompt loop\n"));
+         do {
+           //
+           // clean out all the memory allocated for CONST <something> * return values
+diff --git a/ShellPkg/Application/Shell/Shell.inf b/ShellPkg/Application/Shell/Shell.inf
+index f8a1a2d58d..220a05d60d 100644
+--- a/ShellPkg/Application/Shell/Shell.inf
++++ b/ShellPkg/Application/Shell/Shell.inf
+@@ -42,6 +42,7 @@
+   ConsoleLogger.h
+   ConsoleWrappers.c
+   ConsoleWrappers.h
++  Tb710BringUp.h
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+@@ -66,10 +67,13 @@
+   SortLib
+   HandleParsingLib
+   UefiHiiServicesLib
++  UefiBootManagerLib
++  DxeServicesTableLib
+ 
+ [Guids]
+   gShellVariableGuid                                      ## SOMETIMES_CONSUMES ## GUID
+   gShellAliasGuid                                         ## SOMETIMES_CONSUMES ## GUID
++  gEfiAcpi20TableGuid                                     ## SOMETIMES_CONSUMES ## GUID
+ 
+ [Protocols]
+   gEfiShellProtocolGuid                                   ## PRODUCES
+diff --git a/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c b/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
+index 9116ba9d96..4e71c9814b 100644
+--- a/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
++++ b/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
+@@ -291,10 +291,39 @@ DumpCpuContext (
+   IN OUT EFI_SYSTEM_CONTEXT  SystemContext
+   )
+ {
+-  CHAR8   Buffer[MAX_PRINT_CHARS];
+-  CHAR16  UnicodeBuffer[MAX_PRINT_CHARS];
+-  UINTN   CharCount;
+-  INT32   Offset;
++  CHAR8        Buffer[MAX_PRINT_CHARS];
++  CHAR8        ExcLine[224];
++  CHAR16       UnicodeBuffer[MAX_PRINT_CHARS];
++  CONST CHAR8  *TypeName;
++  UINTN        CharCount;
++  INT32        Offset;
++
++  TypeName = ((UINTN)ExceptionType <= mMaxExceptionNumber)
++             ? mExceptionTypeString[ExceptionType]
++             : "Unknown";
++
++  //
++  // Flush the core fault registers straight to the RAM-log SerialPort BEFORE
++  // touching GetImageName() or walking FP/SP, so a bad stack/FP can never turn
++  // an exception into a silent recursive dead-loop.
++  //
++  CharCount = AsciiSPrint (
++                ExcLine,
++                sizeof (ExcLine),
++                "\n\n[EXC%a] Type=%a(%d) ESR=0x%08lx(EC=0x%02x ISS=0x%07x) ELR=0x%016lx FAR=0x%016lx SP=0x%016lx SPSR=0x%08lx LR=0x%016lx\n",
++                mRecursiveException ? "-REC" : "",
++                TypeName,
++                (INT32)ExceptionType,
++                SystemContext.SystemContextAArch64->ESR,
++                (UINT32)((SystemContext.SystemContextAArch64->ESR >> 26) & 0x3F),
++                (UINT32)(SystemContext.SystemContextAArch64->ESR & 0x01FFFFFF),
++                SystemContext.SystemContextAArch64->ELR,
++                SystemContext.SystemContextAArch64->FAR,
++                SystemContext.SystemContextAArch64->SP,
++                SystemContext.SystemContextAArch64->SPSR,
++                SystemContext.SystemContextAArch64->LR
++                );
++  SerialPortWrite ((UINT8 *)ExcLine, CharCount);
+ 
+   if (mRecursiveException) {
+     STATIC CHAR8 CONST  Message[] = "\nRecursive exception occurred while dumping the CPU state\n";
+@@ -304,7 +333,7 @@ DumpCpuContext (
+ 
+   mRecursiveException = TRUE;
+ 
+-  CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "\n\n%a Exception at 0x%016lx\n", mExceptionTypeString[ExceptionType], SystemContext.SystemContextAArch64->ELR);
++  CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "\n\n%a Exception at 0x%016lx\n", TypeName, SystemContext.SystemContextAArch64->ELR);
+   SerialPortWrite ((UINT8 *)Buffer, CharCount);
+ 
+   // Prepare a unicode buffer for ConOut, if applicable, in case the buffer

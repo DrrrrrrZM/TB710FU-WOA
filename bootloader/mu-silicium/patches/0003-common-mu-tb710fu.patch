@@ -1,0 +1,53 @@
+diff --git a/PcBdsPkg/MsBootPolicy/MsBootPolicy.c b/PcBdsPkg/MsBootPolicy/MsBootPolicy.c
+index 25ac988f..072ba0d1 100644
+--- a/PcBdsPkg/MsBootPolicy/MsBootPolicy.c
++++ b/PcBdsPkg/MsBootPolicy/MsBootPolicy.c
+@@ -7,7 +7,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include "MsBootPolicy.h"
+ 
+-#define USB_DRIVE_SECOND_CHANCE_DELAY_S  6
++#define USB_DRIVE_SECOND_CHANCE_DELAY_S  1
+ 
+ static BOOT_SEQUENCE  mDefaultBootSequence[] = {
+   MsBootHDD,
+@@ -559,15 +559,21 @@ PauseToLetUsbDrivesEnumerateThroughHubs (
+     return;
+   }
+ 
++  DEBUG ((DEBUG_ERROR, "[MSP] pause enter (USB_DRIVE_SECOND_CHANCE_DELAY_S=%d)\n", (UINT32)USB_DRIVE_SECOND_CHANCE_DELAY_S));
++
+   // 100ns units. so *10 = us, then *1000 = ms, then *1000 again = s
+   Status = gBS->SetTimer (PauseEvent, TimerRelative, 10 * 1000 * 1000 * USB_DRIVE_SECOND_CHANCE_DELAY_S);
+   if (!EFI_ERROR (Status)) {
+     Status = gBS->WaitForEvent (1, &PauseEvent, &SignalIndex);
++    DEBUG ((DEBUG_ERROR, "[MSP] pause WaitForEvent returned: %r\n", Status));
+     if (EFI_ERROR (Status)) {
+       DEBUG ((DEBUG_ERROR, "Wait for Event failed! %r\n", Status));
+     }
++  } else {
++    DEBUG ((DEBUG_ERROR, "[MSP] pause SetTimer failed: %r\n", Status));
+   }
+ 
++  DEBUG ((DEBUG_ERROR, "[MSP] pause exit\n"));
+   gBS->CloseEvent (PauseEvent);
+ }
+ 
+@@ -679,13 +685,17 @@ MsBootPolicyEntry (
+         }
+ 
+         Status = SelectAndBootDevice (&gEfiSimpleFileSystemProtocolGuid, FilterOnlyUSB);
++        DEBUG ((DEBUG_ERROR, "[MSP] first USB attempt: %r\n", Status));
+         if (Status == EFI_NOT_FOUND) {
+           DEBUG ((DEBUG_WARN, "USB boot desired, but no USB devices found on first attempt\n"));
+           // attempting USB boot but no USB devices were found.
+           // USB enumeration through (crappy, slow) hubs may take a while, especially in
+           // debug builds. wait a number of seconds and try one more time.
++          DEBUG ((DEBUG_ERROR, "[MSP] before USB pause\n"));
+           PauseToLetUsbDrivesEnumerateThroughHubs ();
++          DEBUG ((DEBUG_ERROR, "[MSP] after USB pause, retrying\n"));
+           Status = SelectAndBootDevice (&gEfiSimpleFileSystemProtocolGuid, FilterOnlyUSB);
++          DEBUG ((DEBUG_ERROR, "[MSP] second USB attempt: %r\n", Status));
+           if (EFI_ERROR (Status)) {
+             DEBUG ((DEBUG_WARN, "Second chance USB boot failed! Status = %r\n", Status));
+           }

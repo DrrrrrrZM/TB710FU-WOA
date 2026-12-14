@@ -1,0 +1,1929 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 4d20855..23438db 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -8,7 +8,7 @@ _StackBase:
+ 
+ _StackSize:
+   .quad FD_SIZE         /* Image Size */
+-  .quad 0               /* Flags */
++  .quad 0x8             /* Flags (BIT3: image may be placed anywhere) */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
+diff --git a/Silicon/Qualcomm/LanaiPkg/LanaiPkg.dsc.inc b/Silicon/Qualcomm/LanaiPkg/LanaiPkg.dsc.inc
+index d8e888e..5e9fdf2 100644
+--- a/Silicon/Qualcomm/LanaiPkg/LanaiPkg.dsc.inc
++++ b/Silicon/Qualcomm/LanaiPkg/LanaiPkg.dsc.inc
+@@ -17,7 +17,8 @@
+   #
+   # KEP
+   #
+-  HAS_ACTLR_EL1_UNIMPLEMENTED_ERRATA         = 1
++  # dbg68: SM8650 (Lanai) supports ACTLR_EL1; patching mrs actlr_el1 -> 0 clears SMP bit6 and hangs secondary cores
++  HAS_ACTLR_EL1_UNIMPLEMENTED_ERRATA         = 0
+   HAS_AMCNTENSET0_EL0_UNIMPLEMENTED_ERRATA   = 1
+   HAS_GIC_V3_WITHOUT_IRM_FLAG_SUPPORT_ERRATA = 1
+   HAS_PSCI_MEMPROTECT_FAILING_ERRATA         = 0
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
+index 9432499..22eba8c 100644
+--- a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
++++ b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
+@@ -141,28 +141,18 @@ ArmSmmuDetachAll (
+     // Set Masked SMR ID
+     MaskedSmrId = SmrId & ~SmrMask;
+ 
+-    // Verify Stream
+-    if (ArmSmmuSkipStream (SmrMask, MaskedSmrId, SkipStreams, SkipStreamCount)) {
+-      BOOLEAN AlreadyTracked = FALSE;
+-
+-      // Go thru each Contect Bank
+-      for (UINT32 i = 0; i < NumContextBanks; i++) {
+-        // Compare Context Bank Index
+-        if (ContextBank[i] == ContextBankIndex) {
+-          AlreadyTracked = TRUE;
+-          break;
+-        }
+-      }
+-
+-      // ?
+-      if (!AlreadyTracked && NumContextBanks < 16) {
+-        ContextBank[NumContextBanks++] = ContextBankIndex;
+-      }
+-
+-      // Skip this Context Bank
++    // dbg62: surgically detach ONLY UFS (ufshc@1d84000, SID=0x0060) and its own CB.
++    // Leaving USB (0x0040), crypto (0x0480), MDP (0x1c00), 0x0080, 0x0540, and CB 1..70
++    // untouched avoids the +26s..+30s 900e crashdump while giving UFSDxe a clean SMR/CB.
++    if (MaskedSmrId != 0x0060) {
+       continue;
+     }
+ 
++    // Track this detached Context Bank so only it gets freed below
++    if (NumContextBanks < 16) {
++      ContextBank[NumContextBanks++] = ContextBankIndex;
++    }
++
+     // Set FAULT Mode
+     S2cr  = ((S2CR_TYPE_FAULT & S2CR_TYPE_MASK) << S2CR_TYPE_SHIFT);
+     S2cr |= ((ContextBankIndex & S2CR_CBNDX_MASK) << S2CR_CBNDX_SHIFT);
+@@ -180,26 +170,9 @@ ArmSmmuDetachAll (
+   // Invalidate TLB
+   ArmInvalidateTlb ();
+ 
+-  // Go thru all Context Banks
+-  for (UINT32 i = 0; i < SmmuDevice.NumContextBanks; i++) {
+-    BOOLEAN AlreadyTracked = FALSE;
+-
+-    // Go thru each Context Bank
+-    for (UINT32 j = 0; j < NumContextBanks; j++) {
+-      // Compare Context Bank ID
+-      if (ContextBank[j] == i) {
+-        AlreadyTracked = TRUE;
+-        break;
+-      }
+-    }
+-
+-    // Skip Context Bank
+-    if (AlreadyTracked) {
+-      continue;
+-    }
+-
+-    // Free Context Bank
+-    ArmSmmuFreeContextBank (i);
++  // dbg62: free ONLY the Context Bank(s) that belonged to detached UFS stream(s)
++  for (UINT32 j = 0; j < NumContextBanks; j++) {
++    ArmSmmuFreeContextBank (ContextBank[j]);
+   }
+ }
+ 
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c b/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+index 1fb1b20..d82243f 100644
+--- a/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
++++ b/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+@@ -40,30 +40,30 @@ DeviceBootManagerAfterConsole ()
+   gBS->SignalEvent (InitEvent);
+   gBS->CloseEvent  (InitEvent);
+ 
+-  return NULL;
+-}
+-
+-EFI_DEVICE_PATH_PROTOCOL**
+-EFIAPI
+-DeviceBootManagerOnDemandConInConnect ()
+-{
+-  EFI_STATUS Status;
+-  EFI_EVENT  InitEvent;
+-
+-  // Create USB Controller Start Event
++  // dbg78 (upstream PR #2176): Start USB controller during a normal boot.
++  // Previously this lived in DeviceBootManagerOnDemandConInConnect(), which
++  // BDS only invokes on an on-demand ConIn connect. On USB/DBG2 devices with
++  // no PEP that means the controller is never started before Windows boots,
++  // which upstream reports as a Windows boot failure. tb710fu has DBG2 in
++  // its FV and no PEP, so apply the same move.
+   Status = gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, DummyNotify, NULL, &gUsbControllerInitGuid, &InitEvent);
+   if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "%a: Failed to Create USB Port Controller Start Event! Status = %r\n", __FUNCTION__, Status));
++    DEBUG ((EFI_D_ERROR, "%a: Failed to Create USB Controller Start Event! Status = %r\n", __FUNCTION__, Status));
+     return NULL;
+   }
+-
+-  // Start USB Controller
+   gBS->SignalEvent (InitEvent);
+   gBS->CloseEvent  (InitEvent);
+ 
+   return NULL;
+ }
+ 
++EFI_DEVICE_PATH_PROTOCOL**
++EFIAPI
++DeviceBootManagerOnDemandConInConnect ()
++{
++  return NULL;
++}
++
+ VOID
+ EFIAPI
+ DeviceBootManagerProcessBootCompletion (OUT EFI_BOOT_MANAGER_LOAD_OPTION *BootOption)
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/SmBiosTableLib/Utils.c b/Silicon/Qualcomm/QcomPkg/Library/SmBiosTableLib/Utils.c
+index ba8b007..c4f1e33 100644
+--- a/Silicon/Qualcomm/QcomPkg/Library/SmBiosTableLib/Utils.c
++++ b/Silicon/Qualcomm/QcomPkg/Library/SmBiosTableLib/Utils.c
+@@ -153,7 +153,7 @@ GetDdrSpeeds (
+     return EFI_ABORTED;
+   }
+ 
+-  // Get Current DDR Freq
++  // Get Current DDR Freq (MHz clock)
+   Status = mDdrInfoProtocol->GetDDRFreq (mDdrInfoProtocol, CurrentSpeed);
+   if (EFI_ERROR (Status)) {
+     return Status;
+@@ -165,19 +165,27 @@ GetDdrSpeeds (
+     return Status;
+   }
+ 
+-  // Go thru each DDR Freq
+-  for (UINT8 i = 0; i < DdrFreqTable.num_ddr_freqs; i++) {
+-    // Verify DDR Freq
++  // Find highest enabled DDR clock frequency (kHz); last slot may be disabled
++  UINT32 MaxFreqKhz = 0;
++  for (UINT8 i = 0; i < DdrFreqTable.num_ddr_freqs && i < 14; i++) {
+     if (!DdrFreqTable.ddr_freq[i].freq_khz || !DdrFreqTable.ddr_freq[i].enable) {
+       continue;
+     }
+-
+-    // Save Max DDR Freq
+-    if (i == DdrFreqTable.num_ddr_freqs - 1) {
+-      *MaxSpeed = DdrFreqTable.ddr_freq[i].freq_khz / 1000;
++    if (DdrFreqTable.ddr_freq[i].freq_khz > MaxFreqKhz) {
++      MaxFreqKhz = DdrFreqTable.ddr_freq[i].freq_khz;
+     }
+   }
+ 
++  // SMBIOS Type 17 reports data transfer rate in MT/s (2x DDR clock MHz).
++  // Report max enabled MT/s as ConfiguredSpeed to match runtime dynamic scaling.
++  if (MaxFreqKhz > 0) {
++    *MaxSpeed     = (MaxFreqKhz / 1000) * 2;
++    *CurrentSpeed = *MaxSpeed;
++  } else {
++    *MaxSpeed     = (*CurrentSpeed) * 2;
++    *CurrentSpeed = (*CurrentSpeed) * 2;
++  }
++
+   return EFI_SUCCESS;
+ }
+ 
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
+index 7264cf3..3e9818f 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
+@@ -5,6 +5,7 @@
+ #include <Library/MemoryMapHelperLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/PcdLib.h>
++#include <Protocol/EFIClock.h>
+ 
+ #include <Configuration/BootDevices.h>
+ 
+@@ -253,6 +254,74 @@ FreeMemoryBuffers ()
+   }
+ }
+ 
++STATIC
++VOID
++KeepDisplayClocksAlive (VOID)
++{
++  EFI_STATUS          Status;
++  EFI_CLOCK_PROTOCOL *Clock = NULL;
++  UINTN               Id;
++  BOOLEAN             En, On;
++  STATIC CONST CHAR8 *CONST Clks[] = {
++    "gcc_disp_ahb_clk",
++    "gcc_disp_hf_axi_clk",
++    "gcc_disp_xo_clk",
++    "gcc_qmip_disp_ahb_clk",
++    "disp_cc_mdss_non_gdsc_ahb_clk",
++    "disp_cc_mdss_rscc_ahb_clk",
++    "disp_cc_mdss_ahb_clk",
++    "disp_cc_mdss_mdp_clk",
++    "disp_cc_mdss_mdp_lut_clk",
++    "disp_cc_mdss_accu_clk",
++    "disp_cc_mdss_byte0_clk",
++    "disp_cc_mdss_byte0_intf_clk",
++    "disp_cc_mdss_byte1_clk",
++    "disp_cc_mdss_byte1_intf_clk",
++    "disp_cc_mdss_pclk0_clk",
++    "disp_cc_mdss_pclk1_clk",
++    "disp_cc_mdss_esc0_clk",
++    "disp_cc_mdss_esc1_clk",
++    "disp_cc_mdss_vsync_clk"
++  };
++
++  Status = gBS->LocateProtocol (&gEfiClockProtocolGuid, NULL, (VOID **)&Clock);
++  if (EFI_ERROR (Status) || Clock == NULL) {
++    DEBUG ((EFI_D_ERROR, "[DISP-DBG] LocateClockProto: %r\n", Status));
++    return;
++  }
++
++  STATIC CONST CHAR8 *CONST Gdscs[] = {
++    "disp_cc_mdss_core_gdsc",
++    "disp_cc_mdss_core_int2_gdsc"
++  };
++  for (UINTN g = 0; g < ARRAY_SIZE (Gdscs); g++) {
++    Status = Clock->GetClockPowerDomainID (Clock, Gdscs[g], &Id);
++    if (!EFI_ERROR (Status)) {
++      EFI_STATUS EnSt = Clock->EnableClockPowerDomain (Clock, Id);
++      DEBUG ((EFI_D_ERROR, "[DISP-DBG] %a: en=%r\n", Gdscs[g], EnSt));
++    } else {
++      DEBUG ((EFI_D_ERROR, "[DISP-DBG] %a: GetId=%r\n", Gdscs[g], Status));
++    }
++  }
++
++  for (UINTN i = 0; i < ARRAY_SIZE (Clks); i++) {
++    Status = Clock->GetClockID (Clock, Clks[i], &Id);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_ERROR, "[DISP-DBG] %a: GetId=%r\n", Clks[i], Status));
++      continue;
++    }
++    En = FALSE;
++    On = FALSE;
++    Clock->IsClockEnabled (Clock, Id, &En);
++    Clock->IsClockOn (Clock, Id, &On);
++    EFI_STATUS EnSt = Clock->EnableClock (Clock, Id);
++    BOOLEAN En2 = FALSE, On2 = FALSE;
++    Clock->IsClockEnabled (Clock, Id, &En2);
++    Clock->IsClockOn (Clock, Id, &On2);
++    DEBUG ((EFI_D_ERROR, "[DISP-DBG] %a: pre(%d,%d) en=%r post(%d,%d)\n", Clks[i], En, On, EnSt, En2, On2));
++  }
++}
++
+ EFI_STATUS
+ EFIAPI
+ RegisterFrameBuffer (
+@@ -265,11 +334,15 @@ RegisterFrameBuffer (
+   UINT32               Height;
+   UINT32               ColorDepth;
+ 
++  // dbg65: inspect & vote display GDSC/clocks ON right after ClockDxe
++  KeepDisplayClocksAlive ();
++
+   // Get Frame Buffer Infos
+   Status = GetFrameBufferInfos (&BaseAddress, &Width, &Height, &ColorDepth);
+   if (EFI_ERROR (Status)) {
+     return Status;
+   }
++  DEBUG ((EFI_D_ERROR, "[DISP-DBG] GOP base=0x%lx %ux%u bpp=%u\n", (UINT64)BaseAddress, Width, Height, ColorDepth));
+ 
+   // Allocate Memory
+   Status = AllocateGopMemory ();
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+index 5f42554..5efadc7 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+@@ -14,6 +14,7 @@
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
+   SiliciumPkg/SiliciumPkg.dec
++  QcomPkg/QcomPkg.dec
+ 
+ [LibraryClasses]
+   DebugLib
+@@ -33,6 +34,7 @@
+ [Protocols]
+   gEfiGraphicsOutputProtocolGuid
+   gEfiDevicePathProtocolGuid
++  gEfiClockProtocolGuid
+ 
+ [Depex]
+   TRUE
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SmBiosTableDxe/TableDefinitions.h b/Silicon/Silicium/SiliciumPkg/Drivers/SmBiosTableDxe/TableDefinitions.h
+index 9f56d07..af8ed4c 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/SmBiosTableDxe/TableDefinitions.h
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/SmBiosTableDxe/TableDefinitions.h
+@@ -268,7 +268,8 @@ mSmBiosType4 = {
+     // Processor Characteristics
+     //
+     .ProcessorCharacteristics = BIT2 | BIT9,
+-    .Status                   = BIT0 | BIT1,
++    // SMBIOS Type 4 Status: bit 6 (CPU Socket Populated) | bits 2:0 = 1 (CPU Enabled)
++    .Status                   = BIT6 | BIT0,
+ 
+     //
+     // Processor Cache Handles
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index fdf407b..e4544f4 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -12,12 +12,15 @@
+ #include <Library/PlatformBootManagerLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiBootManagerLib.h>
++#include <Library/DevicePathLib.h>
+ #include <Library/SecureBootHandlerLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/MsBootOptionsLib.h>
+ #include <Library/BootGraphicsLib.h>
+ #include <Library/BootGraphics.h>
+ #include <Library/PrintLib.h>
++#include <Library/BaseLib.h>
+ 
+ #include <Configuration/BootDevices.h>
+ 
+@@ -123,8 +126,12 @@ PlatformBootManagerAfterConsole ()
+     YPos = ScreenHeight * 48 / 50;
+   }
+ 
++  DEBUG ((EFI_D_ERROR, "[P2DBG] AfterConsole: after keypad callback\n"));
++
+   // Execute Secondary After Console
+   DeviceBootManagerAfterConsole ();
++
++  DEBUG ((EFI_D_ERROR, "[P2DBG] AfterConsole done\n"));
+ }
+ 
+ VOID
+@@ -149,10 +156,54 @@ PlatformBootManagerPriorityBoot (IN OUT UINT16 **BootNext)
+   EFI_STATUS                   Status;
+   EFI_BOOT_MANAGER_LOAD_OPTION LoadOption;
+   BOOLEAN                      BootManagerFlag;
++  EFI_BOOT_MANAGER_LOAD_OPTION *Options      = NULL;
++  UINTN                        OptionCount   = 0;
++  UINTN                        Index;
+ 
+   // Unregister Key Callback
+   UnregisterKeyCallback ();
+ 
++  //
++  // dbg71: connect every controller/handle BEFORE we hijack the boot order.
++  //
++  // When BootNext is forced straight to the UEFI Shell (an FV image, no device
++  // path), BDS never walks a storage device path, so DiskIo/Partition/Fat/Ext4
++  // never bind and the Shell sees SimpleFS=0 -- bootmgfw.efi is invisible.
++  // An explicit ConnectAll installs those drivers, so the Shell panel can find
++  // \EFI\Microsoft\Boot\bootmgfw.efi on the ext4 userdata partition.
++  //
++  DEBUG ((EFI_D_ERROR, "[dbg71] PriorityBoot: EfiBootManagerConnectAll\n"));
++  EfiBootManagerConnectAll ();
++
++  //
++  // dbg70: force BootNext = "UEFI Shell" so our dbg69 self-test panel runs and
++  // can auto-chainload \EFI\Microsoft\Boot\bootmgfw.efi (WinPE).
++  //
++  // Reason: once Ext4Dxe exposes /dev/sda14, MsBootPolicy's "Internal Storage"
++  // option finds \EFI\BOOT\BOOTAA64.EFI (Arch's systemd-boot) and boots it
++  // immediately (2s loader.conf timeout) -- no Shell, no Windows entry.
++  // Doing it here (not via registration order) is deterministic: it does not
++  // depend on the BootOrder already stored in NVRAM.
++  //
++  Options = EfiBootManagerGetLoadOptions (&OptionCount, LoadOptionTypeBoot);
++  for (Index = 0; Index < OptionCount; Index++) {
++    if ((Options[Index].Description != NULL) &&
++        (StrCmp (Options[Index].Description, L"UEFI Shell") == 0))
++    {
++      DEBUG ((EFI_D_ERROR, "[dbg70] PriorityBoot: forcing BootNext=%04x (UEFI Shell)\n", Options[Index].OptionNumber));
++      if (*BootNext == NULL) {
++        *BootNext = AllocateZeroPool (sizeof (UINT16));
++      }
++      if (*BootNext != NULL) {
++        **BootNext = Options[Index].OptionNumber;
++      }
++      break;
++    }
++  }
++  if (Options != NULL) {
++    EfiBootManagerFreeLoadOptions (Options, OptionCount);
++  }
++
+   // Get Boot Manager Flag
+   BootManagerFlag = EnterBootManager ();
+   if (BootManagerFlag == FALSE) {
+@@ -177,8 +228,14 @@ PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
+ {
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL Color;
+ 
++  // dbg29: entry/exit breadcrumbs — proves the callback itself returned
++  // (previous evidence: only "WaitCallback(3)" ever printed, so the hang was
++  // NOT inside the callback; these pins make that explicit for every run).
++  DEBUG ((EFI_D_ERROR, "[P2DBG] WaitCallback enter(%d)\n", (UINTN)TimeoutRemain));
++
+   // Verify Combo Message Position
+   if (XPos == 0 && YPos == 0) {
++    DEBUG ((EFI_D_ERROR, "[P2DBG] WaitCallback exit (no pos)\n"));
+     return;
+   }
+ 
+@@ -196,17 +253,71 @@ PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
+     // Print Combo Message
+     AsciiPrintXY (XPos, YPos, &Color, NULL, ComboMessage);
+   }
++
++  DEBUG ((EFI_D_ERROR, "[P2DBG] WaitCallback exit\n"));
+ }
+ 
+ VOID
+ EFIAPI
+ PlatformBootManagerUnableToBoot ()
+ {
+-  EFI_STATUS Status;
++  EFI_STATUS                         Status;
++  EFI_BOOT_MANAGER_LOAD_OPTION       ShellOption;
++  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH  ShellFileNode;
++
++  //
++  // UEFI Shell application GUID (gUefiShellFileGuid, ShellPkg.dec)
++  //
++  STATIC EFI_GUID ShellFileGuid = {
++    0x7c04a583,
++    0x9e3e,
++    0x4f1c,
++    {
++      0xad,
++      0x65,
++      0xe0,
++      0x52,
++      0x68,
++      0xd0,
++      0xb4,
++      0xd1
++    }
++  };
++
++  DEBUG ((EFI_D_ERROR, "[P2DBG] UnableToBoot entered\n"));
+ 
+   // Execute Secondary Unable To Boot
+   DeviceBootManagerUnableToBoot ();
+ 
++  //
++  // tb710fu Phase 2.0: last resort before shutting down — try to launch the
++  // UEFI Shell from the FV so the platform stays alive (the Shell clears the
++  // 5-minute boot watchdog itself once it starts). Only if the Shell cannot
++  // be started do we fall through to the original NoBootOS + shutdown path.
++  //
++  EfiInitializeFwVolDevicepathNode (&ShellFileNode, &ShellFileGuid);
++
++  Status = EfiBootManagerInitializeLoadOption (
++             &ShellOption,
++             LoadOptionNumberUnassigned,
++             LoadOptionTypeBoot,
++             LOAD_OPTION_CATEGORY_APP | LOAD_OPTION_ACTIVE,
++             L"UEFI Shell (fallback)",
++             (EFI_DEVICE_PATH_PROTOCOL *)&ShellFileNode,
++             NULL,
++             0);
++  if (!EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "%a: No boot devices, launching UEFI Shell fallback!\n", __FUNCTION__));
++
++    // Make sure the boot watchdog cannot kill the Shell session
++    gBS->SetWatchdogTimer (0, 0, FALSE, NULL);
++
++    EfiBootManagerBoot           (&ShellOption);
++    EfiBootManagerFreeLoadOption (&ShellOption);
++  } else {
++    DEBUG ((EFI_D_ERROR, "%a: Failed to init UEFI Shell fallback option! Status = %r\n", __FUNCTION__, Status));
++  }
++
+   // Display No Boot OS Logo
+   Status = DisplayBootGraphic (BG_NO_BOOT_OS);
+   if (EFI_ERROR (Status)) {
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+index d2844e0..dcc4292 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+@@ -1,19 +1,109 @@
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/CacheMaintenanceLib.h>
++#include <Library/ArmLib.h>
+ #include <Library/MemoryMapHelperLib.h>
++#include <Library/PrintLib.h>
+ #include <Library/SerialPortLib.h>
+ #include <Library/TimerLib.h>
+ 
+ #include "FrameBuffer.h"
++
++//
++// [P1DBG dbg15] The frame-buffer text renderer is DISABLED.
++//
++// dbg14 nailed it: SEC froze inside the 5th SerialPortWrite, while
++// drawing glyphs into the uncached 0xD5100000 display region (main RAM
++// log stopped at "before DEBUG-before-MemoryInit (FB write)", the FB
++// side log stopped right after "SPW: fb located"). MMU-off streaming
++// writes into that region are unreliable on this board, so dbg15 stops
++// touching the display entirely.
++//
++// SerialPortWrite now appends the raw debug text into a dedicated DRAM
++// log region at 0x980010000 (64 KiB — dbg17, grown from the old 16 KiB
++// ring at 0x980008000, which kept truncating the DXE driver-load log),
++// flushed to physical memory with `dc cvac` + `dsb sy` after every call.
++// Because this library is also the DXE-stage serial port, every DEBUG()
++// printed from now on — SEC, DXE Core and all DXE drivers — lands here
++// and can be read back from the U-Boot shell with:
++//
++//   md.l 0x98000C000 2              (write pointer, end-of-text)
++//   md.b 0x980010000 <len>          (text, len = ptr - 0x980010000)
++//
++// Layout (the reserved slab is 0x980000000..0x98001FFFF, 128 KiB):
++//   0x980000000 .. 0x980007FF0  SEC main log (Sec.c MemLog)
++//   0x98000C000                 write pointer (UINT64, end-of-text)
++//   0x980010000 .. 0x98001FFFF  64 KiB text ring (append-only)
++//
++// The whole slab is declared reserved in the tb710fu MemoryMapLib
++// ("P1DBG_Log", 0x20000) so the DXE-stage page tables keep it mapped and
++// the allocator can't recycle it under our feet.
++//
++// The pointer at 0x98000C000 doubles as a session sentinel: Sec.c wipes
++// it (and the region) at boot, so SerialPortInitialize only resumes
++// appending when it holds a plausible in-range value; otherwise it
++// re-zeroes the 64 KiB area. Calling SerialPortInitialize again later
++// (DXE Core re-init) therefore never destroys earlier output. A stale
++// pointer from a pre-dbg17 layout (0x980008000-based) fails the range
++// check and triggers the same re-zero path.
++//
++#define DBGTEXT_BASE  0x980010000ULL
++#define DBGTEXT_END   0x980020000ULL
++#define DBGTEXT_PTR   0x98000C000ULL
++
++STATIC CHAR8 *mDbgTextPtr = (CHAR8 *)DBGTEXT_BASE;
++
++//
++// Clean the data cache for [Start, Start + Len) (64-byte-stride dc cvac
++// + dsb sy). Legal both with the MMU off (plain clean by PA into DRAM)
++// and on; guarantees the bytes are in physical DRAM before a watchdog
++// reset can hit us.
++//
++STATIC
++VOID
++DbgTextFlush (
++  IN VOID    *Start,
++  IN UINT64  Len
++  )
++{
++  UINT64 Addr = ((UINT64)(UINTN)Start) & ~0x3FULL;
++  UINT64 End  = ((UINT64)(UINTN)Start) + Len;
++
++  while (Addr < End) {
++    __asm__ __volatile__ ("dc cvac, %0" :: "r" (Addr) : "memory");
++    Addr += 64;
++  }
++
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++}
++
++STATIC
++BOOLEAN
++DbgTextPointerValid (
++  IN UINT64  Value
++  )
++{
++  return (Value >= DBGTEXT_BASE) && (Value <= DBGTEXT_END);
++}
++
+ #include "Font.h"
+ 
++//
++// -------------------------------------------------------------------
++// dbg15: everything below is compiled but never called from
++// SerialPortWrite (kept for a future re-enable of the FB renderer once
++// the MMU is up). The static helpers are marked unused to survive
++// -Werror=unused-function.
++// -------------------------------------------------------------------
++//
++
+ inline
+ STATIC
+ UINT8*
+ DrawPixel (
+   IN UINT8  *Pixels,
+   IN UINT32  PixelColor,
+-  IN UINT32  FontScale)
++  IN UINT32  FontScale
++  )
+ {
+   // Repeat Action
+   for (UINT8 i = 0; i < FontScale; i++) {
+@@ -40,7 +130,8 @@ DrawRow (
+   IN UINT8  *Pixels,
+   IN UINT32  RowData,
+   IN UINT32  FontScale,
+-  IN UINTN   Stride)
++  IN UINTN   Stride
++  )
+ {
+   // Repeat Action
+   for (UINT8 i = 0; i < FontScale; i++) {
+@@ -51,7 +142,7 @@ DrawRow (
+     for (UINT8 j = 0; j < FONT_WIDTH; j++) {
+       // Set Pixel Color
+       UINT32 PixelColor = (Data & 1) ? 0xFFFFFFFF : 0x00000000;
+-      
++
+       // Draw Pixel Color
+       Pixels = DrawPixel (Pixels, PixelColor, FontScale);
+ 
+@@ -62,7 +153,7 @@ DrawRow (
+     // Append Stride
+     Pixels += Stride;
+   }
+-  
++
+   return Pixels;
+ }
+ 
+@@ -70,7 +161,8 @@ VOID
+ DrawGlyph (
+   IN UINT8  *Pixels,
+   IN UINT64  Glyph,
+-  IN UINT32  FontScale)
++  IN UINT32  FontScale
++  )
+ {
+   // Calculate Stride
+   UINTN Stride = (FB_WIDTH - (FONT_WIDTH * FontScale)) * FB_BPP;
+@@ -102,11 +194,9 @@ AdvanceNewLine (
+   IN EFI_PHYSICAL_ADDRESS       FbBase,
+   IN UINT64                     FbLength,
+   IN EFI_FRAME_BUFFER_POSITION *CurrentPosition,
+-  IN EFI_FRAME_BUFFER_POSITION  MaxPosition)
++  IN EFI_FRAME_BUFFER_POSITION  MaxPosition
++  )
+ {
+-  // Wait
+-  MicroSecondDelay (FB_DELAY_US);
+-
+   // Update Position
+   CurrentPosition->XPos  = 0;
+   CurrentPosition->YPos += 1;
+@@ -123,7 +213,9 @@ AdvanceNewLine (
+ }
+ 
+ UINT8
+-GetFontScale ()
++GetFontScale (
++  VOID
++  )
+ {
+   // Get Smaller Display Dimension
+   UINT32 ShorterDimension = (FB_WIDTH < FB_HEIGHT) ? FB_WIDTH : FB_HEIGHT;
+@@ -138,7 +230,8 @@ GetFbPositions (
+   IN  UINT64                      FbLength,
+   IN  UINT8                       FontScale,
+   OUT EFI_FRAME_BUFFER_POSITION **CurrentPosition,
+-  OUT EFI_FRAME_BUFFER_POSITION  *MaxPosition)
++  OUT EFI_FRAME_BUFFER_POSITION  *MaxPosition
++  )
+ {
+   EFI_FRAME_BUFFER_POSITION LocalMaxPosition;
+ 
+@@ -157,7 +250,8 @@ VOID
+ WriteFrameBuffer (
+   IN EFI_PHYSICAL_ADDRESS FbBase,
+   IN UINT64               FbLength,
+-  IN UINT8                Character)
++  IN UINT8                Character
++  )
+ {
+   EFI_FRAME_BUFFER_POSITION *CurrentPosition;
+   EFI_FRAME_BUFFER_POSITION  MaxPosition;
+@@ -220,7 +314,8 @@ WriteFrameBuffer (
+ EFI_STATUS
+ GetFrameBufferMemory (
+   OUT EFI_PHYSICAL_ADDRESS *Base,
+-  OUT UINT64               *Length)
++  OUT UINT64               *Length
++  )
+ {
+   EFI_MEMORY_REGION_DESCRIPTOR FbRegion;
+ 
+@@ -242,39 +337,59 @@ UINTN
+ EFIAPI
+ SerialPortWrite (
+   IN UINT8 *Buffer,
+-  IN UINTN  NumberOfBytes)
++  IN UINTN  NumberOfBytes
++  )
+ {
+-  EFI_STATUS           Status;
+-  EFI_PHYSICAL_ADDRESS FbBase;
+-  UINT64               FbLength;
+-
+-  // Get Frame Buffer Memory
+-  Status = GetFrameBufferMemory (&FbBase, &FbLength);
+-  if (EFI_ERROR (Status)) {
+-    return 0;
++  UINTN   Index;
++  UINTN   Written;
++  CHAR8  *Ptr;
++  CHAR8  *Start;
++
++  //
++  // dbg17: pure DRAM text log — no frame-buffer writes, no interrupt
++  // juggling, no framebuffer cache flushes. Append bytes until the
++  // 64 KiB boundary, then flush exactly the touched lines to DRAM and
++  // publish the end pointer (also flushed).
++  //
++  // The write pointer is held in the sentinel slot (DBGTEXT_PTR), NOT in
++  // a static, because DXE Core reloads this module's .data image when it
++  // links the SerialPortLib, which would reset any static back to
++  // DBGTEXT_BASE and overwrite the SEC-stage output. Reading the pointer
++  // from DRAM keeps a single source of truth that survives the SEC->DXE
++  // handoff (identity-mapped, so PA == VA here).
++  //
++  // dbg40: reverted dbg39 daifset #0xF lock (caused ArmTimerDxe hang/reset
++  // in dbg39-r1, matching the dbg21 daifset regression).
++  //
++
++  Ptr = (CHAR8 *)(UINTN)*(volatile UINT64 *)(UINTN)DBGTEXT_PTR;
++  if (!DbgTextPointerValid ((UINT64)Ptr)) {
++    // Slot never initialised (or got clobbered): bootstrap it here so we
++    // still capture output even if SerialPortInitialize was skipped.
++    Ptr = (CHAR8 *)DBGTEXT_BASE;
+   }
+ 
+-  // Get Interrupts State
+-  BOOLEAN InterruptState = ArmGetInterruptState ();
++  Start   = Ptr;
++  Written = 0;
+ 
+-  // Disable Interrupts
+-  if (InterruptState) {
+-    ArmDisableInterrupts ();
+-  }
++  for (Index = 0; Index < NumberOfBytes; Index++) {
++    if ((UINT64)Ptr >= DBGTEXT_END) {
++      break;
++    }
+ 
+-  // Write Debug Message to Frame Buffer
+-  for (UINTN i = 0; i < NumberOfBytes; i++) {
+-    WriteFrameBuffer (FbBase, FbLength, *Buffer++);
++    *Ptr++ = Buffer[Index];
++    Written++;
+   }
+ 
+-  // Enable Interrupts
+-  if (InterruptState) {
+-    ArmEnableInterrupts ();
++  if (Written != 0) {
++    DbgTextFlush (Start, Written);
++    *(volatile UINT64 *)(UINTN)DBGTEXT_PTR = (UINT64)Ptr;
++    mDbgTextPtr = Ptr;
++    DbgTextFlush ((VOID *)(UINTN)DBGTEXT_PTR, 8);
+   }
+ 
+-  // Flush Frame Buffer
+-  WriteBackInvalidateDataCacheRange ((VOID *)FbBase, FbLength);
+-
++  // Always report success so the DebugLib never treats a full 64 KiB
++  // buffer as a serial failure (which could trip asserts downstream).
+   return NumberOfBytes;
+ }
+ 
+@@ -282,28 +397,35 @@ UINTN
+ EFIAPI
+ SerialPortRead (
+   OUT UINT8 *Buffer,
+-  IN  UINTN  NumberOfBytes)
++  IN  UINTN  NumberOfBytes
++  )
+ {
+   return 0;
+ }
+ 
+ BOOLEAN
+ EFIAPI
+-SerialPortPoll ()
++SerialPortPoll (
++  VOID
++  )
+ {
+   return FALSE;
+ }
+ 
+ EFI_STATUS
+ EFIAPI
+-SerialPortSetControl (IN UINT32 Control)
++SerialPortSetControl (
++  IN UINT32 Control
++  )
+ {
+   return EFI_UNSUPPORTED;
+ }
+ 
+ EFI_STATUS
+ EFIAPI
+-SerialPortGetControl (OUT UINT32 *Control)
++SerialPortGetControl (
++  OUT UINT32 *Control
++  )
+ {
+   return EFI_UNSUPPORTED;
+ }
+@@ -316,14 +438,34 @@ SerialPortSetAttributes (
+   IN OUT UINT32             *Timeout,
+   IN OUT EFI_PARITY_TYPE    *Parity,
+   IN OUT UINT8              *DataBits,
+-  IN OUT EFI_STOP_BITS_TYPE *StopBits)
++  IN OUT EFI_STOP_BITS_TYPE *StopBits
++  )
+ {
+   return EFI_UNSUPPORTED;
+ }
+ 
+ EFI_STATUS
+ EFIAPI
+-SerialPortInitialize ()
++SerialPortInitialize (
++  VOID
++  )
+ {
++  UINT64 Saved = *(volatile UINT64 *)(UINTN)DBGTEXT_PTR;
++
++  if (DbgTextPointerValid (Saved)) {
++    // A previous SerialPortInitialize in THIS boot session already set
++    // the area up — resume appending, keep everything printed so far.
++    mDbgTextPtr = (CHAR8 *)(UINTN)Saved;
++  } else {
++    // First init this boot session (Sec.c wiped the sentinel pointer):
++    // clear the 64 KiB text area, publish the fresh start pointer, and
++    // flush both to DRAM.
++    ZeroMem ((VOID *)(UINTN)DBGTEXT_BASE, DBGTEXT_END - DBGTEXT_BASE);
++    mDbgTextPtr = (CHAR8 *)DBGTEXT_BASE;
++    *(volatile UINT64 *)(UINTN)DBGTEXT_PTR = (UINT64)mDbgTextPtr;
++    DbgTextFlush ((VOID *)(UINTN)DBGTEXT_BASE, DBGTEXT_END - DBGTEXT_BASE);
++    DbgTextFlush ((VOID *)(UINTN)DBGTEXT_PTR, 8);
++  }
++
+   return EFI_SUCCESS;
+ }
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/MsBootOptionsLib/MsBootOptionsLib.c b/Silicon/Silicium/SiliciumPkg/Library/MsBootOptionsLib/MsBootOptionsLib.c
+index 5cc415e..f8bd07f 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/MsBootOptionsLib/MsBootOptionsLib.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/MsBootOptionsLib/MsBootOptionsLib.c
+@@ -242,12 +242,17 @@ MsBootOptionsLibRegisterDefaultBootOptions ()
+   EFI_PLATFORM_BOOT_OPTION *BootOption;
+   UINT8                     BootOptionCount;
+ 
+-  // Register Default Boot Options
+-  RegisterFvBootOption (&gMsBootPolicyFileGuid,            L"Internal Storage", (UINTN)-1, LOAD_OPTION_ACTIVE, (UINT8 *)"SSD", sizeof ("SSD"));
+-  RegisterFvBootOption (&gMsBootPolicyFileGuid,            L"USB Storage",      (UINTN)-1, LOAD_OPTION_ACTIVE, (UINT8 *)"USB", sizeof ("USB"));
+-  RegisterFvBootOption (FixedPcdGetPtr (PcdUfpLoaderFile), L"FFU Mode",         (UINTN)-1, LOAD_OPTION_HIDDEN, NULL, 0);
+-
+-  // Get Platform Boot Options
++  //
++  // dbg70: register platform options (UEFI Shell) FIRST.
++  //
++  // EfiBootManagerAddLoadOptionVariable(Position = -1) appends, so registration
++  // order == BootOrder. Previously "Internal Storage" was registered first and,
++  // now that Ext4Dxe exposes /dev/sda14, MsBootPolicy instantly found
++  // \EFI\BOOT\BOOTAA64.EFI (Arch's systemd-boot) there and booted it 2s later --
++  // our dbg69 panel never ran and there was no Windows entry to pick.
++  // Putting the Shell ahead of MsBootPolicy lets the dbg69 self-test panel run
++  // and auto-chainload \EFI\Microsoft\Boot\bootmgfw.efi (WinPE).
++  //
+   GetPlatformBootOptions (&BootOption, &BootOptionCount);
+ 
+   // Register Platform Boot Options
+@@ -255,6 +260,11 @@ MsBootOptionsLibRegisterDefaultBootOptions ()
+     RegisterFvBootOption (BootOption[i].AppGuid, BootOption[i].AppName, (UINTN)-1, BootOption[i].LoadAttribute, NULL, 0);
+   }
+ 
++  // Register MsBootPolicy options (kept as fallback, now behind the Shell)
++  RegisterFvBootOption (&gMsBootPolicyFileGuid,            L"Internal Storage", (UINTN)-1, LOAD_OPTION_ACTIVE, (UINT8 *)"SSD", sizeof ("SSD"));
++  RegisterFvBootOption (&gMsBootPolicyFileGuid,            L"USB Storage",      (UINTN)-1, LOAD_OPTION_ACTIVE, (UINT8 *)"USB", sizeof ("USB"));
++  RegisterFvBootOption (FixedPcdGetPtr (PcdUfpLoaderFile), L"FFU Mode",         (UINTN)-1, LOAD_OPTION_HIDDEN, NULL, 0);
++
+   // Free Buffer
+   if (BootOption != NULL) {
+     FreePool (BootOption);
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c
+index deb5647..9ea3c45 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c
+@@ -1,47 +1,57 @@
+-/**
+-  Copyright (c) 2012-2013, ARM Limited. All rights reserved.
+-  SPDX-License-Identifier: BSD-2-Clause-Patent
+-**/
+-
+-#include <Library/PrintLib.h>
+-#include <Library/SerialPortLib.h>
+-
+-#include "Sec.h"
+-
+-VOID
+-SecCommonExceptionEntry (
+-  IN UINT32 Type,
+-  IN UINTN  LR)
+-{
+-  CHAR8 Buffer[100];
+-  UINTN CharCount;
+-
+-  // Set Exception Message
+-  switch (Type) {
+-    case EXCEPT_AARCH64_SYNCHRONOUS_EXCEPTIONS:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Synchronous Exception at 0x%llx\n", LR);
+-      break;
+-
+-    case EXCEPT_AARCH64_IRQ:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "IRQ Exception at 0x%llx\n", LR);
+-      break;
+-
+-    case EXCEPT_AARCH64_FIQ:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "FIQ Exception at 0x%llx\n", LR);
+-      break;
+-
+-    case EXCEPT_AARCH64_SERROR:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "SError/Abort Exception at 0x%llx\n", LR);
+-      break;
+-
+-    default:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Unknown Exception at 0x%llx\n", LR);
+-      break;
+-  }
+-
+-  // Show Exception Message
+-  SerialPortWrite ((UINT8 *)Buffer, CharCount);
+-
+-  // CPU Dead Loop
+-  CpuDeadLoop ();
+-}
++/**
++  Copyright (c) 2012-2013, ARM Limited. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Library/PrintLib.h>
++#include <Library/SerialPortLib.h>
++
++#include "Sec.h"
++
++VOID
++SecCommonExceptionEntry (
++  IN UINT32 Type,
++  IN UINTN  LR,
++  IN UINTN  ESR,
++  IN UINTN  FAR)
++{
++  CHAR8 Buffer[100];
++  UINTN CharCount;
++
++  // Set Exception Message
++  switch (Type) {
++    case EXCEPT_AARCH64_SYNCHRONOUS_EXCEPTIONS:
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Synchronous Exception at 0x%llx\n", LR);
++      break;
++
++    case EXCEPT_AARCH64_IRQ:
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "IRQ Exception at 0x%llx\n", LR);
++      break;
++
++    case EXCEPT_AARCH64_FIQ:
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "FIQ Exception at 0x%llx\n", LR);
++      break;
++
++    case EXCEPT_AARCH64_SERROR:
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "SError/Abort Exception at 0x%llx\n", LR);
++      break;
++
++    default:
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Unknown Exception at 0x%llx\n", LR);
++      break;
++  }
++
++  // Dump to the RAM log FIRST (FB serial may itself be broken)
++  {
++    CHAR8 Dump[120];
++    AsciiSPrint (Dump, sizeof (Dump), "[P1DBG] EXC type=%u LR=0x%016llx ESR=0x%016llx FAR=0x%016llx\n", Type, LR, ESR, FAR);
++    MemLog (Dump);
++    MemLog ("[P1DBG] EXC: dead loop follows\n");
++  }
++
++  // Show Exception Message
++  SerialPortWrite ((UINT8 *)Buffer, CharCount);
++
++  // CPU Dead Loop
++  CpuDeadLoop ();
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S
+index c508b98..2a5907e 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S
++++ b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S
+@@ -15,8 +15,12 @@
+ #define TO_HANDLER                         \
+   EL1_OR_EL2 (x1)                          \
+ 1:mrs  x1, elr_el1                        ;\
++  mrs  x2, esr_el1                        ;\
++  mrs  x3, far_el1                        ;\
+   b    3f                                 ;\
+ 2:mrs  x1, elr_el2                        ;\
++  mrs  x2, esr_el2                        ;\
++  mrs  x3, far_el2                        ;\
+ 3:bl   ASM_PFX (SecCommonExceptionEntry)  ;
+ 
+ //
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+index 8d586b3..a691815 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -1,174 +1,631 @@
+-/**
+-  Copyright (c) 2011-2017, ARM Limited. All rights reserved.
+-  SPDX-License-Identifier: BSD-2-Clause-Patent
+-**/
+-
+-#include <Library/PcdLib.h>
+-#include <Library/DebugLib.h>
+-#include <Library/PrePiLib.h>
+-#include <Library/DebugAgentLib.h>
+-#include <Library/BaseMemoryLib.h>
+-#include <Library/SerialPortLib.h>
+-#include <Library/PlatformSecLib.h>
+-#include <Library/PrePiHobListPointerLib.h>
+-#include <Library/CacheMaintenanceLib.h>
+-#include <Library/MemoryMapHelperLib.h>
+-#include <Library/TimerLib.h>
+-#include <Library/HobLib.h>
+-
+-#include "Sec.h"
+-
+-#ifndef MDEPKG_NDEBUG
+-STATIC
+-VOID
+-ClearFrameBuffer (VOID)
+-{
+-  EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
+-
+-  // Locate "Display Reserved" Memory Region
+-  LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
+-  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
+-
+-  // Clear Memory Region
+-  if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
+-    ZeroMem ((VOID *)FrameBufferRegion.Address, FrameBufferRegion.Length);
+-  }
+-}
+-
+-STATIC
+-VOID
+-PrintFirmwareVersion (VOID)
+-{
+-  // Clear Frame Buffer
+-  ClearFrameBuffer ();
+-
+-  // Print UEFI Version Message
+-  DEBUG ((EFI_D_WARN, "\n"));
+-  DEBUG ((EFI_D_WARN, "Project Silicium for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
+-  DEBUG ((EFI_D_WARN, "Firmware Version %s Build at %a on %a\n", PcdGetPtr (PcdFirmwareVersionString), __TIME__, __DATE__));
+-  DEBUG ((EFI_D_WARN, "\n"));
+-}
+-#endif
+-
+-STATIC
+-EFI_STATUS
+-InitializeMemory (VOID)
+-{
+-  EFI_STATUS                    Status;
+-  EFI_MEMORY_REGION_DESCRIPTOR  UefiMemoryRegion;
+-  EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
+-
+-  // Locate "DXE Heap" Memory Region
+-  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
+-  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
+-
+-  // Save UEFI Memory Details
+-  UINTN UefiMemoryBase = UefiMemoryRegion.Address;
+-  UINTN UefiMemorySize = UefiMemoryRegion.Length;
+-
+-  // Verify UEFI Memory Base
+-  if (UefiMemoryBase == 0 && UefiMemorySize == 0) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Locate \"DXE Heap\" Memory Region!\n"));
+-    return EFI_NOT_FOUND;
+-  }
+-
+-  // Initialize HOB List
+-  HobList = HobConstructor ((VOID *)UefiMemoryBase, UefiMemorySize, (VOID *)UefiMemoryBase, (VOID *)(UefiMemoryBase + UefiMemorySize));
+-  PrePeiSetHobList (HobList);
+-
+-  // Initialize MMU & Memory HOBs
+-  Status = MemoryPeim (UefiMemoryBase, UefiMemorySize);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
+-
+-  // Build Stack HOB
+-  BuildStackHob (FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+-
+-  return EFI_SUCCESS;
+-}
+-
+-STATIC
+-VOID
+-SecMain (VOID)
+-{
+-  EFI_STATUS Status;
+-
+-  // Do Platform Specific Initialization
+-  PlatformInitialize ();
+-
+-#ifndef MDEPKG_NDEBUG
+-  // Initialize Serial Port
+-  Status = SerialPortInitialize ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Print Firmware Version
+-  PrintFirmwareVersion ();
+-
+-  // Initialize Debug Agent
+-  InitializeDebugAgent (DEBUG_AGENT_INIT_POSTMEM_SEC, NULL, NULL);
+-  SaveAndSetDebugTimerInterrupt (TRUE);
+-#endif
+-
+-  // Initialize Memory
+-  Status = InitializeMemory ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Build CPU HOB
+-  BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
+-
+-  // Set the Boot Mode
+-  SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
+-
+-  // Initialize Platform HOBs
+-  Status = PlatformPeim ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Run Library Cconstructors
+-  ProcessLibraryConstructorList ();
+-
+-  // Decompress all FVs
+-  Status = DecompressFirstFv ();
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Decompress FV! Status = %r\n", Status));
+-    return;
+-  }
+-
+-  // Load DXE Core
+-  Status = LoadDxeCoreFromFv (NULL, 0);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
+-  }
+-}
+-
+-VOID
+-SecEntry (VOID)
+-{
+-  // Disable Data Cache
+-  ArmDisableDataCache ();
+-
+-  // Invalidate Instruction Cache
+-  ArmInvalidateInstructionCache ();
+-
+-  // Enable Instruction Cache
+-  ArmEnableInstructionCache ();
+-
+-  // Invalidate Stack & UEFI FD D-Cache
+-  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+-  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
+-
+-  // Verify Exception Vector Table
+-  ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
+-
+-  // Enable new Exception Vector Table
+-  ArmWriteVBar ((UINTN)SecVectorTable);
+-
+-  // Enter Main SEC Function
+-  SecMain ();
+-}
++/**
++  Copyright (c) 2011-2017, ARM Limited. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Library/PcdLib.h>
++#include <Library/PrintLib.h>
++#include <Library/DebugLib.h>
++#include <Library/PrePiLib.h>
++#include <Library/DebugAgentLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/SerialPortLib.h>
++#include <Library/PlatformSecLib.h>
++#include <Library/PrePiHobListPointerLib.h>
++#include <Library/CacheMaintenanceLib.h>
++#include <Library/MemoryMapHelperLib.h>
++#include <Library/TimerLib.h>
++#include <Library/HobLib.h>
++
++#include "Sec.h"
++
++//
++// [P1DBG] RAM ring log: written to free DRAM at 0x980000000 (64KB).
++// Survives a watchdog WARM reset — read it back from the U-Boot shell with
++// `md.l 0x980000000 100` / the reader script. Independent of FB serial.
++//
++#define P1DBG_LOG_BASE  0x980000000ULL
++// dbg15: shrunk from 0x98000F000 — main SEC markers only need a few
++// hundred bytes, so the 8 KiB window is plenty. (dbg17: the serial
++// text log moved to 0x980010000..0x980020000 and this window stayed
++// put; 0x98000C000 still holds its write-pointer sentinel.)
++#define P1DBG_LOG_END   0x980007FF0ULL
++
++// Sentinel slot of the serial-port DRAM text log (see
++// FrameBufferSerialPortLib.c). Wiped at boot so SerialPortInitialize
++// re-zeroes its 64 KiB area instead of resuming a stale session.
++#define DBGTEXT_PTR     0x98000C000ULL
++
++STATIC CHAR8 *mLogPtr = (CHAR8 *)P1DBG_LOG_BASE;
++
++// Clean the data cache for [Start, Start + Len) (64-byte stride `dc cvac`
++// + `dsb sy`) so a log line written microseconds before a crash/reset is
++// guaranteed to be in physical DRAM when U-Boot reads it back.
++STATIC
++VOID
++MemLogFlush (
++  IN VOID    *Start,
++  IN UINT64  Len
++  )
++{
++  UINT64 Addr = ((UINT64)(UINTN)Start) & ~0x3FULL;
++  UINT64 End  = ((UINT64)(UINTN)Start) + Len;
++
++  while (Addr < End) {
++    __asm__ __volatile__ ("dc cvac, %0" :: "r" (Addr) : "memory");
++    Addr += 64;
++  }
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++}
++
++// Wipe the log area (4 KiB + the end-pointer slot) BEFORE the first line is
++// written, so remnants of the previous OS session can't be mistaken for
++// this boot's trace.
++VOID
++MemLogReset (
++  VOID
++  )
++{
++  ZeroMem ((VOID *)(UINTN)P1DBG_LOG_BASE, 0x1000);
++  ZeroMem ((VOID *)(UINTN)P1DBG_LOG_END, 8);
++  // dbg15: kill the serial text-log sentinel too, so this boot's
++  // SerialPortInitialize re-zeroes the 16 KiB area instead of appending
++  // onto the previous session's bytes.
++  ZeroMem ((VOID *)(UINTN)DBGTEXT_PTR, 8);
++  MemLogFlush ((VOID *)(UINTN)P1DBG_LOG_BASE, 0x1000);
++  MemLogFlush ((VOID *)(UINTN)P1DBG_LOG_END, 8);
++  MemLogFlush ((VOID *)(UINTN)DBGTEXT_PTR, 8);
++  mLogPtr = (CHAR8 *)P1DBG_LOG_BASE;
++}
++
++VOID
++MemLog (
++  IN CONST CHAR8 *Msg
++  )
++{
++  CHAR8 *LineStart = mLogPtr;
++
++  if ((UINT64)mLogPtr >= P1DBG_LOG_END) {
++    return;
++  }
++
++  while (*Msg != 0 && (UINT64)mLogPtr < P1DBG_LOG_END - 1) {
++    *mLogPtr++ = *Msg++;
++  }
++  *mLogPtr++ = '\n';
++
++  // Flush this line to DRAM immediately, then publish the end pointer
++  // (also flushed) so U-Boot knows how far we got
++  MemLogFlush (LineStart, (UINT64)mLogPtr - (UINT64)LineStart);
++  *(volatile UINT64 *)(UINTN)(P1DBG_LOG_END) = (UINT64)mLogPtr;
++  MemLogFlush ((VOID *)(UINTN)P1DBG_LOG_END, 8);
++}
++
++#ifndef MDEPKG_NDEBUG
++STATIC
++VOID
++ClearFrameBuffer (VOID) __attribute__ ((unused));
++STATIC
++VOID
++ClearFrameBuffer (VOID)
++{
++  EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
++
++  // Locate "Display Reserved" Memory Region
++  LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
++  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
++  // Clear Memory Region (chunked + instrumented: the 25MB clear hung on tb710fu)
++  if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
++    DEBUG ((EFI_D_ERROR, "[P1DBG] CFB: region @0x%016llx len=0x%016llx\n", FrameBufferRegion.Address, FrameBufferRegion.Length));
++
++    UINT64 ClearBase = FrameBufferRegion.Address;
++    UINT64 ClearLen  = FrameBufferRegion.Length;
++    UINT64 Off       = 0;
++    UINT32 ChunkIdx  = 0;
++
++    while (Off < ClearLen) {
++      UINT64 Chunk = ((ClearLen - Off) > 0x400000) ? 0x400000 : (ClearLen - Off);
++      DEBUG ((EFI_D_ERROR, "[P1DBG] CFB: chunk %u start @0x%016llx\n", ChunkIdx, ClearBase + Off));
++      ZeroMem ((VOID *)(ClearBase + Off), Chunk);
++      DEBUG ((EFI_D_ERROR, "[P1DBG] CFB: chunk %u done\n", ChunkIdx));
++      Off += Chunk;
++      ChunkIdx++;
++    }
++
++    DEBUG ((EFI_D_ERROR, "[P1DBG] CFB: all chunks done\n"));
++  MemLog ("[P1DBG] CFB: all chunks done\n");
++  }
++}
++
++STATIC
++VOID
++PrintFirmwareVersion (VOID) __attribute__ ((unused));
++STATIC
++VOID
++PrintFirmwareVersion (VOID)
++{
++  // Clear Frame Buffer
++  ClearFrameBuffer ();
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: ClearFrameBuffer done\n"));
++  MemLog ("[P1DBG] SEC: ClearFrameBuffer done\n");
++
++  // Print UEFI Version Message
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: printing version lines\n"));
++  MemLog ("[P1DBG] SEC: printing version lines\n");
++  DEBUG ((EFI_D_WARN, "\n"));
++  DEBUG ((EFI_D_WARN, "Project Silicium for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
++  DEBUG ((EFI_D_WARN, "Firmware Version %s Build at %a on %a\n", PcdGetPtr (PcdFirmwareVersionString), __TIME__, __DATE__));
++  DEBUG ((EFI_D_WARN, "\n"));
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: version printed OK\n"));
++  MemLog ("[P1DBG] SEC: version printed OK\n");
++}
++#endif
++
++STATIC
++EFI_STATUS
++InitializeMemory (VOID)
++{
++  EFI_STATUS                    Status;
++  EFI_MEMORY_REGION_DESCRIPTOR  UefiMemoryRegion;
++  EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
++
++  // Locate "DXE Heap" Memory Region
++  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
++  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
++
++  // Save UEFI Memory Details
++  UINTN UefiMemoryBase = UefiMemoryRegion.Address;
++  UINTN UefiMemorySize = UefiMemoryRegion.Length;
++
++  // Verify UEFI Memory Base
++  if (UefiMemoryBase == 0 && UefiMemorySize == 0) {
++    DEBUG ((EFI_D_ERROR, "Failed to Locate \"DXE Heap\" Memory Region!\n"));
++    return EFI_NOT_FOUND;
++  }
++
++  // Initialize HOB List
++  HobList = HobConstructor ((VOID *)UefiMemoryBase, UefiMemorySize, (VOID *)UefiMemoryBase, (VOID *)(UefiMemoryBase + UefiMemorySize));
++  PrePeiSetHobList (HobList);
++
++  // Initialize MMU & Memory HOBs
++  Status = MemoryPeim (UefiMemoryBase, UefiMemorySize);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  // Build Stack HOB
++  BuildStackHob (FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++UINT32
++SecMmioRead32 (
++  IN UINT64 Address
++  )
++{
++  UINT32 Val = *(volatile UINT32 *)(UINTN)Address;
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++  return Val;
++}
++
++STATIC
++VOID
++SecMmioWrite32 (
++  IN UINT64 Address,
++  IN UINT32 Value
++  )
++{
++  *(volatile UINT32 *)(UINTN)Address = Value;
++  __asm__ __volatile__ ("dsb sy" ::: "memory");
++}
++
++// dbg91: minimal SPMI Arbiter v7 single-byte write/read strictly for EE0-owned
++// primary peripherals (owner==0 && bit24==1, e.g., PM8550B eUSB2 repeater 0x7FD, APID=593).
++STATIC
++UINT32
++SecSpmiFindEe0PrimaryApid (
++  IN UINT32 Ppid
++  )
++{
++  CONST UINT64 SpmiCore = 0x0C400000ULL;
++  CONST UINT64 SpmiCnfg = 0x0C42D000ULL;
++  UINT32       Ver;
++  UINT32       Apid;
++
++  Ver = SecMmioRead32 (SpmiCore);
++  if ((Ver & 0xF0000000U) != 0x70000000U) {
++    return 0xFFFFFFFFU;
++  }
++
++  for (Apid = 0; Apid < 1024; Apid++) {
++    UINT32 Raw   = SecMmioRead32 (SpmiCore + 0x2000ULL + 4ULL * Apid);
++    UINT32 Owner = SecMmioRead32 (SpmiCnfg + 4ULL * Apid) & 0x7U;
++    if (((Raw >> 8) & 0xFFFU) == (Ppid & 0xFFFU) &&
++        (Raw & (1U << 24)) != 0 &&
++        Owner == 0)
++    {
++      return Apid;
++    }
++  }
++
++  return 0xFFFFFFFFU;
++}
++
++STATIC
++BOOLEAN
++SecSpmiWriteByte (
++  IN UINT32 Apid,
++  IN UINT8  RegOff,
++  IN UINT8  Val
++  )
++{
++  CONST UINT64 Ch = 0x0C500000ULL + 0x1000ULL * Apid;
++  UINT32       St = 0;
++  UINT32       i;
++
++  SecMmioWrite32 (Ch + 0x04, 0);
++  SecMmioWrite32 (Ch + 0x10, Val);
++  SecMmioWrite32 (Ch + 0x00, (0U << 27) | ((UINT32)RegOff << 4));
++  for (i = 0; i < 1000; i++) {
++    St = SecMmioRead32 (Ch + 0x08);
++    if ((St & 1U) != 0) {
++      break;
++    }
++    MicroSecondDelay (1);
++  }
++  return ((St & 1U) != 0 && (St & 0xEU) == 0);
++}
++
++STATIC
++BOOLEAN
++SecSpmiReadByte (
++  IN  UINT32 Apid,
++  IN  UINT8  RegOff,
++  OUT UINT8  *OutVal
++  )
++{
++  CONST UINT64 Obs = 0x0C440000ULL + 0x20ULL * Apid;
++  UINT32       St  = 0;
++  UINT32       i;
++
++  SecMmioWrite32 (Obs + 0x04, 0);
++  SecMmioWrite32 (Obs + 0x00, (1U << 27) | ((UINT32)RegOff << 4));
++  for (i = 0; i < 1000; i++) {
++    St = SecMmioRead32 (Obs + 0x08);
++    if ((St & 1U) != 0) {
++      break;
++    }
++    MicroSecondDelay (1);
++  }
++  if ((St & 1U) == 0 || (St & 0xEU) != 0) {
++    return FALSE;
++  }
++  *OutVal = (UINT8)(SecMmioRead32 (Obs + 0x18) & 0xFFU);
++  return TRUE;
++}
++
++// dbg90/dbg91: U-Boot leaves usb@a600000 in active Device/Gadget mode (GCTL.PRTCAPDIR=2,
++// DCTL.RUN_STOP=1, DEVTEN=0x1e1f, QSCRATCH VBUS overrides set) and PM8550B eUSB2 repeater
++// in Device mode (0xFDE8=0, 0xFDED=0). Cleanly stop Gadget, soft-reset DWC3, switch PM8550B
++// eUSB2 repeater & usb_1_hsphy to Host mode, clear QSCRATCH device overrides, switch
++// GCTL.PRTCAPDIR=1 (Host), and HCRST xHCI.
++STATIC
++VOID
++UsbDwc3SwitchToHost (
++  VOID
++  )
++{
++  CONST UINT64 GccUsbGdscr = 0x00139004ULL;
++  CONST UINT64 U           = 0x0A600000ULL;
++  CONST UINT64 Q           = 0x0A6F8800ULL;
++  CONST UINT64 HsPhy       = 0x088E3000ULL;
++  UINT32       Gdscr;
++  UINT32       Reg;
++  UINT32       RptrApid;
++  UINT32       i;
++  CHAR8        Buf[160];
++
++  Gdscr = SecMmioRead32 (GccUsbGdscr);
++  if ((Gdscr & 0x80000000U) == 0) {
++    AsciiSPrint (Buf, sizeof (Buf), "[P1DBG] USB: GDSC off (0x%08x), skip\n", Gdscr);
++    MemLog (Buf);
++    return;
++  }
++
++  AsciiSPrint (
++    Buf,
++    sizeof (Buf),
++    "[P1DBG] USB pre: GCTL=0x%08x DCTL=0x%08x DEVTEN=0x%08x DSTS=0x%08x Q10=0x%08x\n",
++    SecMmioRead32 (U + 0xC110),
++    SecMmioRead32 (U + 0xC704),
++    SecMmioRead32 (U + 0xC708),
++    SecMmioRead32 (U + 0xC70C),
++    SecMmioRead32 (Q + 0x10)
++    );
++  MemLog (Buf);
++
++  // 1. Mask all Device interrupts and halt U-Boot Gadget
++  SecMmioWrite32 (U + 0xC708, 0);
++  Reg = SecMmioRead32 (U + 0xC704);
++  SecMmioWrite32 (U + 0xC704, Reg & ~(1U << 31));
++  for (i = 0; i < 500; i++) {
++    if ((SecMmioRead32 (U + 0xC70C) & (1U << 22)) != 0) {
++      break;
++    }
++    MicroSecondDelay (100);
++  }
++
++  // 2. Drain and mask Gadget Event Buffers 0..3 so level IRQ SPI 133 de-asserts
++  for (i = 0; i < 4; i++) {
++    UINT32 Cnt = SecMmioRead32 (U + 0xC40C + 0x10 * i) & 0xFFFFU;
++    if (Cnt != 0) {
++      SecMmioWrite32 (U + 0xC40C + 0x10 * i, Cnt);
++    }
++    SecMmioWrite32 (U + 0xC408 + 0x10 * i, 0x80000000U);
++    SecMmioWrite32 (U + 0xC400 + 0x10 * i, 0);
++    SecMmioWrite32 (U + 0xC404 + 0x10 * i, 0);
++  }
++
++  // 3. DWC3 Device core soft reset (DCTL.CSFTRST)
++  Reg = (SecMmioRead32 (U + 0xC704) & ~(1U << 31)) | (1U << 30);
++  SecMmioWrite32 (U + 0xC704, Reg);
++  for (i = 0; i < 100; i++) {
++    if ((SecMmioRead32 (U + 0xC704) & (1U << 30)) == 0) {
++      break;
++    }
++    MicroSecondDelay (2000);
++  }
++  MicroSecondDelay (50000);
++
++  // 4. dbg91: Program PM8550B eUSB2 Repeater (sid=7, 0xFD00, EE0-owned) to Host mode
++  //    per Linux phy-qcom-eusb2-repeater.c: EUSB2_FORCE_EN_5=0x40, EUSB2_FORCE_VAL_5=0x40
++  RptrApid = SecSpmiFindEe0PrimaryApid (0x7FDU);
++  if (RptrApid != 0xFFFFFFFFU) {
++    BOOLEAN W1, W2, W3;
++    UINT8   R08 = 0xFF, R46 = 0xFF, RE8 = 0xFF, RED = 0xFF;
++
++    W1 = SecSpmiWriteByte (RptrApid, 0x46, 0x80);
++    W2 = SecSpmiWriteByte (RptrApid, 0xE8, 0x40);
++    W3 = SecSpmiWriteByte (RptrApid, 0xED, 0x40);
++    MicroSecondDelay (1000);
++    SecSpmiReadByte (RptrApid, 0x08, &R08);
++    SecSpmiReadByte (RptrApid, 0x46, &R46);
++    SecSpmiReadByte (RptrApid, 0xE8, &RE8);
++    SecSpmiReadByte (RptrApid, 0xED, &RED);
++    AsciiSPrint (
++      Buf,
++      sizeof (Buf),
++      "[P1DBG] USB rptr apid=%u wr=%u/%u/%u rd 08=%02x 46=%02x e8=%02x ed=%02x\n",
++      RptrApid,
++      W1 ? 1U : 0U,
++      W2 ? 1U : 0U,
++      W3 ? 1U : 0U,
++      R08,
++      R46,
++      RE8,
++      RED
++      );
++    MemLog (Buf);
++  } else {
++    MemLog ("[P1DBG] USB rptr: APID 0x7FD not found\n");
++  }
++
++  // 5. Clear usb_1_hsphy (0x088E3000) Device-mode overrides (Linux phy-snps-eusb2.c)
++  SecMmioWrite32 (HsPhy + 0x64, SecMmioRead32 (HsPhy + 0x64) & ~1U);
++  SecMmioWrite32 (HsPhy + 0x94, SecMmioRead32 (HsPhy + 0x94) & ~(1U << 1));
++
++  // 6. Clear QSCRATCH Device-mode VBUS/Session overrides
++  SecMmioWrite32 (Q + 0x10, SecMmioRead32 (Q + 0x10) & ~((1U << 20) | (1U << 28)));
++  SecMmioWrite32 (Q + 0x30, SecMmioRead32 (Q + 0x30) & ~(1U << 24));
++
++  // 7. Disable USB2/USB3 PHY suspend quirks and switch GCTL.PRTCAPDIR -> HOST (1)
++  SecMmioWrite32 (U + 0xC200, SecMmioRead32 (U + 0xC200) & ~(1U << 6));
++  SecMmioWrite32 (U + 0xC2C0, SecMmioRead32 (U + 0xC2C0) & ~(1U << 17));
++  Reg = SecMmioRead32 (U + 0xC110);
++  Reg = (Reg & ~(3U << 12)) | (1U << 12);
++  SecMmioWrite32 (U + 0xC110, Reg);
++  MicroSecondDelay (10000);
++
++  // 8. Clean xHCI Host Controller Reset (USBCMD.HCRST)
++  SecMmioWrite32 (U + 0x20, SecMmioRead32 (U + 0x20) & ~1U);
++  for (i = 0; i < 200; i++) {
++    if ((SecMmioRead32 (U + 0x24) & 1U) != 0) {
++      break;
++    }
++    MicroSecondDelay (100);
++  }
++  SecMmioWrite32 (U + 0x20, (1U << 1));
++  for (i = 0; i < 100; i++) {
++    UINT32 Cmd = SecMmioRead32 (U + 0x20);
++    UINT32 Sts = SecMmioRead32 (U + 0x24);
++    if ((Cmd & (1U << 1)) == 0 && (Sts & (1U << 11)) == 0) {
++      break;
++    }
++    MicroSecondDelay (1000);
++  }
++
++  AsciiSPrint (
++    Buf,
++    sizeof (Buf),
++    "[P1DBG] USB post: GCTL=0x%08x USBCMD=0x%08x USBSTS=0x%08x P1=0x%08x P2=0x%08x\n",
++    SecMmioRead32 (U + 0xC110),
++    SecMmioRead32 (U + 0x20),
++    SecMmioRead32 (U + 0x24),
++    SecMmioRead32 (U + 0x420),
++    SecMmioRead32 (U + 0x430)
++    );
++  MemLog (Buf);
++}
++
++STATIC
++VOID
++SecMain (VOID)
++{
++  EFI_STATUS Status;
++
++  // dbg62: re-enable PlatformInitialize() with surgical UFS-only (0x0060) SMMU detach
++  PlatformInitialize ();
++
++  // dbg90: cleanly stop U-Boot DWC3 Gadget and switch usb@a600000 to Host mode
++  UsbDwc3SwitchToHost ();
++
++#ifndef MDEPKG_NDEBUG
++  // [P1DBG] Stage marker
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: PlatformInitialize done\n"));
++  MemLog ("[P1DBG] SEC: PlatformInitialize done\n");
++
++  // Initialize Serial Port
++  Status = SerialPortInitialize ();
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  // [P1DBG] Stage marker
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: SerialPortInitialize done\n"));
++  MemLog ("[P1DBG] SEC: SerialPortInitialize done\n");
++
++  // [P1DBG] Isolate CPACR_EL1 / VFP enable: the only earlier CPACR write
++  // happens in _ModuleEntryPoint BEFORE any log line exists, so repeat it
++  // here under bracket markers (and log the readback value) to prove
++  // whether Gunyah traps this register from EL1 at this stage.
++  MemLog ("[P1DBG] SEC: before CPACR/VFP enable\n");
++  {
++    UINT64 Cpacr;
++    __asm__ __volatile__ ("mrs %0, cpacr_el1" : "=r" (Cpacr) :: "memory");
++    Cpacr |= 0x300000ULL;              // FPEN = 0b11 (Full access, EL0+EL1)
++    __asm__ __volatile__ ("msr cpacr_el1, %0" :: "r" (Cpacr) : "memory");
++    __asm__ __volatile__ ("mrs %0, cpacr_el1" : "=r" (Cpacr) :: "memory");
++    {
++      CHAR8 B[80];
++      AsciiSPrint (B, sizeof (B), "[P1DBG] SEC: CPACR_EL1=0x%llx\n", Cpacr);
++      MemLog (B);
++    }
++  }
++  MemLog ("[P1DBG] SEC: after CPACR/VFP enable\n");
++
++  // dbg13: 100k-spin timer probe removed — dbg12 already proved the
++  // counter is healthy (SPW#1/#2 d == 192000 exactly), so this probe
++  // is no longer needed and only added a busy window.
++  // Print Firmware Version — TEMPORARILY SKIPPED (dbg11): the trace died
++  // between "SerialPortInitialize done" and "before PrintFirmwareVersion",
++  // so bypass this whole block (it contains ClearFrameBuffer, the 25MB
++  // wipe that hung once before) to isolate the variable.
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: before PrintFirmwareVersion\n"));
++  MemLog ("[P1DBG] SEC: before PrintFirmwareVersion\n");
++  // PrintFirmwareVersion ();
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: after PrintFirmwareVersion (skipped)\n"));
++  MemLog ("[P1DBG] SEC: after PrintFirmwareVersion (skipped)\n");
++
++  // dbg14: the only calls between the PFV markers and "before MemoryInit"
++  // are InitializeDebugAgent + SaveAndSetDebugTimerInterrupt — both linked
++  // from DebugAgentLibNull (pure no-ops, verified in BUILDLOG). Bracket
++  // EVERY call here. Markers use MemLog-FIRST ordering on purpose: if the
++  // DEBUG/SerialPortWrite FB path is the killer, the RAM marker is already
++  // committed before the risky write is attempted.
++  MemLog ("[P1DBG] SEC: before InitializeDebugAgent\n");
++  InitializeDebugAgent (DEBUG_AGENT_INIT_POSTMEM_SEC, NULL, NULL);
++  MemLog ("[P1DBG] SEC: after InitializeDebugAgent\n");
++
++  MemLog ("[P1DBG] SEC: before SaveAndSetDebugTimerInterrupt\n");
++  SaveAndSetDebugTimerInterrupt (TRUE);
++  MemLog ("[P1DBG] SEC: after SaveAndSetDebugTimerInterrupt\n");
++#endif
++
++  // dbg14: split the "before MemoryInit" marker into the DEBUG (FB write)
++  // part and the MemLog part, so a freeze inside DebugPrint →
++  // FrameBufferSerialPortLib.SerialPortWrite is distinguishable from a
++  // freeze inside our own MemLog/cache-flush.
++  MemLog ("[P1DBG] SEC: before DEBUG-before-MemoryInit (FB write)\n");
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: before MemoryInit\n"));
++  MemLog ("[P1DBG] SEC: after DEBUG-before-MemoryInit (FB write ok)\n");
++
++  MemLog ("[P1DBG] SEC: before MemoryInit\n");
++
++  // Initialize Memory
++  Status = InitializeMemory ();
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: InitializeMemory FAILED %r\n", Status));
++    return;
++  }
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: after MemoryInit / MMU\n"));
++  MemLog ("[P1DBG] SEC: after MemoryInit / MMU\n");
++
++  // Build CPU HOB
++  BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
++
++  // Set the Boot Mode
++  SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
++
++  // Initialize Platform HOBs
++  Status = PlatformPeim ();
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: PlatformPeim done\n"));
++  MemLog ("[P1DBG] SEC: PlatformPeim done\n");
++
++  // Run Library Cconstructors
++  ProcessLibraryConstructorList ();
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: constructors done\n"));
++  MemLog ("[P1DBG] SEC: constructors done\n");
++
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: decompressing FVs\n"));
++  MemLog ("[P1DBG] SEC: decompressing FVs\n");
++  Status = DecompressFirstFv ();
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Failed to Decompress FV! Status = %r\n", Status));
++    return;
++  }
++
++  DEBUG ((EFI_D_ERROR, "[P1DBG] SEC: before DXE Core\n"));
++  MemLog ("[P1DBG] SEC: before DXE Core\n");
++  Status = LoadDxeCoreFromFv (NULL, 0);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
++  }
++}
++
++VOID
++SecEntry (VOID)
++{
++  // [P1DBG] Wipe stale remnants + mark a new boot session FIRST (RAM log
++  // persists across resets)
++  MemLogReset ();
++  MemLog ("=== BOOT dbg50 ===");
++
++  {
++    UINTN CurEl, Sctlr;
++    __asm__ __volatile__ ("mrs %0, CurrentEL" : "=r" (CurEl));
++    Sctlr = ArmReadSctlr ();
++    {
++      CHAR8 B[80];
++      AsciiSPrint (B, sizeof (B), "[P1DBG] CurrentEL=0x%llx SCTLR=0x%llx\n", CurEl, Sctlr);
++      MemLog (B);
++    }
++  }
++
++  // Disable Data Cache
++  ArmDisableDataCache ();
++
++  // Invalidate Instruction Cache
++  ArmInvalidateInstructionCache ();
++
++  // Enable Instruction Cache
++  ArmEnableInstructionCache ();
++
++  // Invalidate Stack & UEFI FD D-Cache
++  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
++  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
++
++  // Verify Exception Vector Table
++  ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
++
++  // Enable new Exception Vector Table
++  ArmWriteVBar ((UINTN)SecVectorTable);
++
++  // Enter Main SEC Function
++  SecMain ();
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.h b/Silicon/Silicium/SiliciumPkg/Sec/Sec.h
+index 092bda0..bf55c83 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.h
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.h
+@@ -1,33 +1,37 @@
+-/**
+-  Copyright (c) 2011 - 2020, Arm Limited. All rights reserved.
+-  SPDX-License-Identifier: BSD-2-Clause-Patent
+-**/
+-
+-#ifndef _SEC_H_
+-#define _SEC_H_
+-
+-VOID
+-SecVectorTable ();
+-
+-VOID
+-SecCommonExceptionEntry (
+-  IN UINT32 Type,
+-  IN UINTN  LR
+-  );
+-
+-EFI_STATUS
+-EFIAPI
+-MemoryPeim (
+-  IN EFI_PHYSICAL_ADDRESS  UefiMemoryBase,
+-  IN UINT64                UefiMemorySize
+-  );
+-
+-EFI_STATUS
+-EFIAPI
+-PlatformPeim ();
+-
+-VOID
+-EFIAPI
+-ProcessLibraryConstructorList ();
+-
+-#endif /* _SEC_H_ */
++/**
++  Copyright (c) 2011 - 2020, Arm Limited. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef _SEC_H_
++#define _SEC_H_
++
++VOID
++SecVectorTable ();
++
++VOID
++SecCommonExceptionEntry (
++  IN UINT32 Type,
++  IN UINTN  LR,
++  IN UINTN  ESR,
++  IN UINTN  FAR
++  );
++
++EFI_STATUS
++EFIAPI
++MemoryPeim (
++  IN EFI_PHYSICAL_ADDRESS  UefiMemoryBase,
++  IN UINT64                UefiMemorySize
++  );
++
++EFI_STATUS
++EFIAPI
++PlatformPeim ();
++
++VOID
++EFIAPI
++ProcessLibraryConstructorList ();
++
++#endif /* _SEC_H_ */
++
++VOID MemLog (IN CONST CHAR8 *Msg);

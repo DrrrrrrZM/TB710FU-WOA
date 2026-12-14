@@ -1,0 +1,117 @@
+## @file
+#
+#  Lenovo tb710fu (SM8650) flash definition — Phase 1, pure open source.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+##
+
+################################################################################
+#
+# FD Section
+#
+################################################################################
+
+[FD.SILICIUM_UEFI]
+BaseAddress   = $(FD_BASE)|gArmTokenSpaceGuid.PcdFdBaseAddress # The base address of the FLASH Device.
+Size          = $(FD_SIZE)|gArmTokenSpaceGuid.PcdFdSize        # The size in bytes of the FLASH Device
+ErasePolarity = 1
+
+# This one is tricky, it must be: BlockSize * NumBlocks = Size
+BlockSize     = 0x1000
+NumBlocks     = $(FD_BLOCKS)
+
+0x00000000|$(FD_SIZE)
+gArmTokenSpaceGuid.PcdFvBaseAddress|gArmTokenSpaceGuid.PcdFvSize
+FV = FVMAIN_COMPACT
+
+[FV.FvMain]
+FvNameGuid         = CD8D4C84-20AD-4073-8A28-3400FAE05941
+BlockSize          = 0x1000
+NumBlocks          = 0        # This FV gets compressed so make it just big enough
+FvAlignment        = 8        # FV alignment and FV attributes setting.
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+
+  !include Include/APRIORI.inc
+  !include Include/DXE.inc
+
+  # RAM Manager (Plan B 2026-12-10: EnvDxeEnhanced provides EFI_RAMPARTITION_PROTOCOL)
+  INF SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf
+
+  # SmBios
+  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+  INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
+
+  # ACPI (Phase 1 + dbg103-wifi + dbg112: FACP / APIC(6 cores, ITS-free) / GTDT / MCFG / DSDT / PPTT)
+  # AcpiTableDxe / AcpiPlatformDxe are included via Include/DXE.inc
+  !if $(ENABLE_ACPI) == 1
+  FILE FREEFORM = PCD(gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiTableStorageFile) {
+    SECTION RAW = tb710fuPkg/AcpiTables/FACP.aml
+    SECTION RAW = tb710fuPkg/AcpiTables/APIC.aml
+    SECTION RAW = tb710fuPkg/AcpiTables/GTDT.aml
+    SECTION RAW = tb710fuPkg/AcpiTables/MCFG.aml
+    SECTION RAW = tb710fuPkg/AcpiTables/DSDT.aml
+    SECTION RAW = tb710fuPkg/AcpiTables/PPTT.aml
+  }
+  !endif
+
+  # RawFiles needed by Qcom DXEs
+  FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {
+    SECTION UI = "SecParti.cfg"
+    SECTION RAW = Binaries/tb710fu/RawFiles/SecParti.cfg
+  }
+
+  # dbg93: PIL config for PILDxe (FULL_ADSP + FULL_ADSP_DTB)
+  FILE FREEFORM = 21E9BDD9-6C3F-4F10-84A5-BBEC322741F1 {
+    SECTION UI = "uefipil.cfg"
+    SECTION RAW = Binaries/tb710fu/RawFiles/uefipil.cfg
+  }
+
+  # IORT DT (enables UFS cache coherency in XBL_DT)
+  INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
+
+  !include QcomPkg/Extra.fdf.inc
+
+[FV.FVMAIN_COMPACT]
+FvAlignment        = 8
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+
+  INF SiliciumPkg/Sec/Sec.inf
+
+  # dbg42: re-enable LZMA compression for FVMAIN (giulia.fdf layout) so the
+  # closed Qcom UFS driver stack fits comfortably inside the 4 MiB FD.
+  FILE FV_IMAGE = 9E21FD93-9C72-4C15-8C4B-E77F1DB2D792 {
+    SECTION GUIDED EE4E5898-3914-4259-9D6E-DC7BD79403CF PROCESSING_REQUIRED = TRUE {
+      SECTION FV_IMAGE = FVMAIN
+    }
+  }
+
+  !include SiliciumPkg/Common.fdf.inc

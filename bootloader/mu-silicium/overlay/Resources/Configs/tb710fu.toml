@@ -1,0 +1,38 @@
+#
+# Lenovo tb710fu (SM8650) — Phase 1
+#
+# U-Boot zero-flash test: push the combined BootShim + FD file
+# (Build/tb710fuPkg/<MODE>_CLANGPDB/FV/SILICIUM_UEFI.fd-bootshim) to the
+# tablet and load it with `booti`. kernel_compression = "none" keeps the
+# payload uncompressed so `booti` can consume it directly (BootShim is
+# built with REQUIRES_KERNEL_HEADER=1, i.e. it carries a valid ARM64
+# Image header with "ARM\x64" at offset 0x38).
+#
+
+#
+# Boot Shim Configs
+#
+[boot_shim]
+requires_kernel_header = true
+
+#
+# UEFI FD Configs
+#
+[uefi_fd]
+base = 0xA7100000
+size = 0x400000   # dbg22: 3 MiB -> 4 MiB (uncompressed FVMAIN)
+
+#
+# Android Boot Image Kernel Configs
+#
+[boot_image_kernel]
+kernel_compression = "none"
+append_dtb         = false
+
+#
+# Android Boot Image Configs
+#
+[boot_image]
+header_version = 4
+os_version     = "16.0.0"
+os_patch_level = "2026-07"
