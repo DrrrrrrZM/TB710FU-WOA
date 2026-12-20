@@ -29,7 +29,7 @@
 | 原生 CPU 调频与温控 | ✅ | `tb710pep.sys`（接入 Windows 原生 FxPPM 接管 4 个 EPSS CPU 域 + L3 + TSENS 闭环温控 + 触控/启动提频）+ `tb710boost.exe` 前台切换助手；Mu UEFI 修正 SMBIOS 8448 MT/s 与 1 插槽 PPTT |
 | 实体按键与 Modern Standby | ✅ | `tb710keys.sys`（SPMI Observer 双实例 HID 电源/音量键 + 幽灵音量条修复 + GSIV 513 唤醒中断；短时 S0ix 待机唤醒验收通过，长时待机 DRIPS 功耗未完整压测） |
 | 内存识别（8 GB / 12 GB） | ✅ | Mu-Silicium 动态内存分区探测（12 GB 版本完整识别可用） |
-| 原装 Pogo 键盘 | ❌ | 暂未适配 Windows 驱动 |
+| 原装 Pogo 键盘 + 触控板 | ⚠️ 实验性（AI 生成） | `tb710pogo.sys` — root 枚举 KMDF + VHF，QUP1 SE7 UART：原装 Pogo 键盘 + 4 触点 Precision Touchpad。**AI 生成代码，需独立审查。** 已知触控板轻触/双指轻触延迟约 200 ms，仍在调查。 |
 | USB-C 外接 DP 投屏 | ❌ | 暂未在 Windows KMD 中启用 |
 | 指纹 / 蜂窝 / GPS | ❌ | 指纹无 Windows 驱动；本机为 Wi-Fi 版无基带 |
 
@@ -73,6 +73,7 @@ drivers/
   tb710bt/        WCN7850 GENI UART14 3.2 Mbaud 蓝牙 BTHX 过滤驱动（异步固件下载）
   tb710wcn/       WCN7850 GICv3-MBI PCIe Wi-Fi 中断桥与 qcwlanhmt8380 修补脚本
   tb710touch/     Novatek NT36532 触控与手写笔 HID 微驱动 + gen_nvt_fw_blob.py
+  tb710pogo/      原装 Pogo 键盘 + 4 触点 Precision Touchpad（root KMDF/VHF；实验性、AI 生成）
   tb710sensors/   ADSP FastRPC SSC HID 传感器驱动（ALS / 加速度计 / 陀螺仪）与诊断脚本
   tb710cam/       SM8650 CAMSS AVStream 三摄驱动与软件 ISP
   tb710face/      离线人脸解锁 Credential Provider 与 LocalSystem 服务
