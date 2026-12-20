@@ -29,7 +29,7 @@ VHF; it is not a HIDClass minidriver and does not depend on an ACPI device node.
 | UART pins | TLMM GPIO62 (TX) / GPIO63 (RX), `qup1_se7` mux 1 |
 | Plug / control | GPIO81 low-active insertion detect, GPIO100 TX-enable, GPIO137 wake (no IRQ wired yet) |
 | Clocks | `GCC_QUPV3_WRAP1_S7_CLK`; QUP >= 2.5 uses 14.7456 MHz / OVS16 / div1, older path 29.4912 MHz / OVS32 |
-| Power | PM8550B `vreg_l1b_1p8` / `vreg_l8b_1p8` must already be supplied by the separate T5 `boot_a` image. This driver **does not write RPMh or SPMI**. |
+| Power | PM8550B `vreg_l1b_1p8` / `vreg_l8b_1p8` are enabled by the T5 `boot_a` DTB (`ldo1`/`ldo8` `regulator-boot-on`; verified enabled at 1.800 V / 3.296 V HPM). This driver **does not write RPMh or SPMI**; see [`T5_POWER.md`](T5_POWER.md). |
 | Wire protocol | OWB PPP framing (`7E 7E FF ... 7E`), `0x7D` escaping and scrambling. Event `0x11` keyboard, `0x12` consumer, `0x13` touchpad, `0x16` uplink. |
 | HID IDs | Keyboard report ID1, Consumer ID2, Touchpad/PTP ID3; feature IDs 4..7 |
 | Touchpad | Four virtual contacts; logical X `0..3211`, Y `0..1879`; physical X `87.0 mm`, Y `49.0 mm` in the 546-byte v1.0.0.17 report descriptor |
@@ -55,6 +55,7 @@ are **not** part of this directory.
 | `install_pogo.ps1` / `INSTALL_POGO.bat` | Target-device package verification, test signing, CAT generation and root-devnode installation (elevates by design) |
 | `pack_pogo.ps1` | Builds a local package directory/zip from the build output |
 | `tests/` | Host-side unit tests, HID descriptor parser checks and deterministic scheduler models |
+| `T5_POWER.md` | T5 PM8550B rail handoff, baseline-U-Boot/DTB hardware verification and rollback notes |
 
 ## Runtime design
 
