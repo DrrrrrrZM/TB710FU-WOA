@@ -37,7 +37,7 @@ automatic C: partition expansion support 8/12 GB RAM and 128/256/512 GB UFS).
 | CPU / L3 / DDR Scaling & Thermals | ✅ | `tb710pep.sys` (native Windows FxPPM PEP across 4 EPSS CPU domains + L3 + TSENS thermal loop + TouchBoost) + `tb710boost.exe` foreground-switch helper; Mu UEFI SMBIOS 8448 MT/s & 1-socket PPTT |
 | Power / Volume Keys & S0ix | ✅ | `tb710keys.sys` (SPMI Observer dual-instance HID + phantom-key fix + GSIV 513 wake IRQ; Modern Standby enter/wake verified; long-term DRIPS power draw not fully benchmarked) |
 | RAM (8 GB / 12 GB) | ✅ | Mu-Silicium dynamic RAM partition probing (full 12 GB usable RAM verified) |
-| Original Pogo Keyboard | ❌ | Not ported to Windows yet |
+| Original Pogo Keyboard + Touchpad | ⚠️ Experimental | `tb710pogo.sys` — root-enumerated KMDF + VHF over QUP1 SE7 UART: original Pogo keyboard and 4-contact Precision Touchpad. Known touchpad click/two-finger-tap latency (~200 ms) remains under investigation. |
 | External USB-C DisplayPort | ❌ | Not enabled in Windows KMD |
 | Fingerprint / Cellular / GPS | ❌ | No Windows driver (fingerprint); Wi-Fi-only tablet (no modem) |
 
@@ -82,6 +82,7 @@ drivers/
   tb710bt/        WCN7850 GENI UART14 3.2 Mbaud Bluetooth BTHX filter driver (async FW download)
   tb710wcn/       WCN7850 GICv3-MBI PCIe Wi-Fi interrupt bridge & qcwlanhmt8380 patcher
   tb710touch/     Novatek NT36532 touch/stylus HID minidriver + gen_nvt_fw_blob.py
+  tb710pogo/      Original Pogo keyboard + 4-contact Precision Touchpad (root KMDF/VHF; experimental)
   tb710sensors/   ADSP FastRPC SSC HID sensors (ALS, 3D Accel, 3D Gyro) & PowerShell diagnostic tools
   tb710cam/       SM8650 CAMSS AVStream triple-camera driver & software ISP
   tb710face/      Offline face unlock Credential Provider & LocalSystem service

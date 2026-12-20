@@ -32,3 +32,15 @@ make -C src/u-boot ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 # Adjust paths in scripts/build.sh, then run:
 ./scripts/build.sh
 ```
+
+## TB710FU Pogo keyboard power DTB
+
+`overlay/arch/arm/dts/sm8650-lenovo-tb710fu-u-boot.dtsi` also describes the
+two PM8550B rails used by the Pogo keyboard cover: LDO1B (`vreg_l1b_1p8`,
+1.800 V) and LDO8B (`vreg_l8b_1p8`, 3.296 V), both with
+`regulator-boot-on;`. They are enabled by U-Boot's regulator uclass so Windows
+does not need a PMIC driver for the accessory. The TB710FU hardware test used
+the intact baseline U-Boot code with only its appended DTB replaced by the DTB
+built from this overlay; U-Boot reported both rails enabled at the expected
+voltages in HPM mode. See `drivers/tb710pogo/T5_POWER.md` for the hashes,
+readback evidence and rollback notes.

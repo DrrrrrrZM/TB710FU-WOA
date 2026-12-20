@@ -1,0 +1,65 @@
+;----------------------------------------------------------------------------
+; tb710pogo.inf - Lenovo TB710FU Pogo keyboard (QUP1 SE7 UART)
+;
+; ROOT-enumerated KMDF function driver plus VHF lower filter.  No ACPI node,
+; no HIDClass minidriver binding, no PM8550B/RPMh code.  First-boot power is
+; still supplied by the separate T5 boot_a image.
+;----------------------------------------------------------------------------
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %MfgName%
+CatalogFile = tb710pogo.cat
+DriverVer   = 12/19/2026,1.0.0.18
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+tb710pogo.sys = 1,,
+
+[Manufacturer]
+%MfgName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = Tb710Pogo_Install, ROOT\TB710POGO
+
+[Tb710Pogo_Install.NT]
+CopyFiles = Tb710Pogo_Drivers
+
+[Tb710Pogo_Install.NT.HW]
+AddReg = Tb710Pogo_HW_AddReg
+
+[Tb710Pogo_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
+[Tb710Pogo_Install.NT.Wdf]
+KmdfService = tb710pogo, Tb710Pogo_Wdf
+
+[Tb710Pogo_Wdf]
+KmdfLibraryVersion = 1.15
+
+[Tb710Pogo_Install.NT.Services]
+AddService = tb710pogo, 0x00000002, Tb710Pogo_Service_Inst
+
+[Tb710Pogo_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\tb710pogo.sys
+
+[Tb710Pogo_Drivers]
+tb710pogo.sys
+
+[Strings]
+MfgName     = "TB710FU WoA"
+DiskName    = "TB710FU Pogo Keyboard VHF Driver Disk"
+DeviceDesc  = "TB710FU Pogo Keyboard and Precision Touchpad (UART/VHF)"
+ServiceDesc = "TB710FU Pogo Keyboard VHF Driver"
