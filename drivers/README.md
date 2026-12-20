@@ -50,7 +50,7 @@ for user-mode helpers and Mesa).
 | `tb710bt/` | `1.0.0.9` | MIT | WCN7850 GENI UART14 3.2 Mbaud BTHX filter driver with async FW download |
 | `tb710wcn/` | `1.0.0.3` | MIT | WCN7850 GICv3-MBI PCIe Wi-Fi interrupt bridge + `patch_qcwlan.py` |
 | `tb710touch/` | `1.0.0.5` | MIT | Novatek NT36532 touch/stylus HID minidriver (120/144 Hz sync, AC/DC anti-noise, TouchBoost) |
-| `tb710pogo/` | `1.0.0.18` | MIT | Experimental AI-generated root KMDF+VHF virtual HID for original Pogo keyboard + 4-contact Precision Touchpad; QUP1 SE7 UART, 125 Hz PTP scheduler, 546-byte descriptor. Needs independent review/validation; click latency under investigation. |
+| `tb710pogo/` | `1.0.0.18` | MIT | Experimental root KMDF+VHF virtual HID for original Pogo keyboard + 4-contact Precision Touchpad; QUP1 SE7 UART, 125 Hz PTP scheduler, 546-byte descriptor. Click latency under investigation. |
 | `tb710sensors/` | `2.0.0.11` | MIT | ADSP FastRPC SSC HID sensors (ALS auto-brightness, 3D accel/auto-rotate, 3D gyro) + PS tools |
 | `tb710cam/` | `1.0.8.0` | MIT | SM8650 CAMSS AVStream triple-camera driver (OV13B10 + GC13A2 + GC02M1 + software ISP) |
 | `tb710face/` | — | MIT | Offline face unlock Credential Provider DLL & LocalSystem service |

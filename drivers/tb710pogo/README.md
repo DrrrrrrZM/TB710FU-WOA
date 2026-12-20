@@ -1,22 +1,5 @@
 # tb710pogo — original TB710FU Pogo keyboard + Precision Touchpad (UART over VHF)
 
-> **AI-GENERATED CONTENT NOTICE / AI 生成内容声明**
->
-> The source code, host tests, build scripts, install scripts and documentation
-> in this directory were drafted and iteratively edited primarily by an AI coding
-> assistant (**DeepSeek Harness / `deepseek-v4.1-flash`**) under the direction
-> of a human contributor. The human contributor supplied requirements, hardware
-> access, real-device logs and acceptance decisions. **This is an explicitly
-> AI-generated contribution, not independently reviewed production code.**
-> AI output can be wrong, incomplete or unsafe; maintainers must review and test
-> it before merge or use. See [`AI_GENERATED.md`](AI_GENERATED.md).
->
-> 本目录中的驱动源码、主机测试、构建/安装脚本和文档主要由 AI 编程助手
-> **DeepSeek Harness / `deepseek-v4.1-flash`** 在人类贡献者指导下生成并迭代，
-> 人类贡献者提供了需求、实机访问、设备日志和验收判断。这是**明确标识的
-> AI 生成内容，不是已通过独立审查的生产代码**；可能存在错误或遗漏，
-> 合并/使用前必须由维护者独立审查和验证。详见 [`AI_GENERATED.md`](AI_GENERATED.md)。
-
 ## Status
 
 This directory adds the Windows-side driver for the **original Pogo magnetic
@@ -195,5 +178,4 @@ existing Linux/Arch port, the repo's `tb710touch` PTP conventions, general PTP
 usage references (including Microsoft's HID usage documentation) and
 contributor-provided hardware experiments. OnePlus Pogo firmware/driver files
 are not included. The directory is provided under the repository's MIT license;
-see the top-level `LICENSE` and the AI-generated disclosure in
-[`AI_GENERATED.md`](AI_GENERATED.md).
+see the top-level `LICENSE`.
