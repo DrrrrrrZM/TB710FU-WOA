@@ -9,6 +9,10 @@ mkdir -p "$OUT"
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DIR/test_touch_sync.c" -o "$OUT/test_touch_sync"
 "$OUT/test_touch_sync"
 
+# Host self-check on NT36532 active-pen payload parsing / HID report build
+cc -std=c11 -O2 -Wall -Wextra -Werror "$DIR/test_pen_parse.c" -o "$OUT/test_pen_parse"
+"$OUT/test_pen_parse"
+
 clang \
   --target=aarch64-pc-windows-msvc \
   -std=c11 \

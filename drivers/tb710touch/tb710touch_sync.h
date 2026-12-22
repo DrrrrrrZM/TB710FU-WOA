@@ -187,6 +187,122 @@ static inline uint8_t TbTouchChargerCmdForAcDc(uint32_t acDcCondition) {
     return (acDcCondition == 0u) ? NVT_CMD_CHARGER_ON : NVT_CMD_CHARGER_OFF;
 }
 
+/* ---- Novatek NT36532 active-pen payload (Linux NT36XXX_SPI nt36xxx.c) ----
+ * The touch frame read from EVENT_BUF_ADDR is POINT_DATA_LEN+1 = 109 bytes
+ * (pt[0] is the SPI command byte, pt[1..108] the payload).  Active-pen data
+ * occupies pt[66..79] (PEN_DATA_LEN = 14):
+ *   [66]     pen_format_id: 0x01 = coordinates, 0xF0 = pen MAC, 0xF1 = pen id,
+ *            0xFF = no pen present, anything else = unknown
+ *   [67..68] X (big endian, 0..32000 with the 10x super-resolution)
+ *   [69..70] Y (big endian, 0..20000)
+ *   [71..72] pressure (big endian, 0..4095)
+ *   [73]     tilt X (signed int8), [74] tilt Y (signed int8)
+ *   [75..76] distance (big endian; non-zero = pen in range, hovering)
+ *   [77]     bit0 = button 1 (barrel/stylus), bit1 = button 2 (eraser)
+ *   [78]     pen battery, [79] reserved
+ * The firmware-side host command that enables pen reporting is 0x7B on
+ * EVENT_MAP_HOST_CMD (0x50), sub-command 0x01 (0x00 disables, 0x02/0x03 BLE). */
+#define NVT_PEN_DATA_OFFSET      66u
+#define NVT_PEN_DATA_LEN         14u
+#define NVT_PEN_FORMAT_NONE      0xFFu
+#define NVT_PEN_FORMAT_COORD     0x01u
+#define NVT_PEN_FORMAT_MAC       0xF0u
+#define NVT_PEN_FORMAT_ID        0xF1u
+#define NVT_PEN_MAX_WIDTH        32000u
+#define NVT_PEN_MAX_HEIGHT       20000u
+#define NVT_PEN_PRESSURE_MAX     4095u
+#define NVT_CMD_SUPPORT_PEN      0x7Bu
+
+typedef struct _TB_PEN_SAMPLE {
+    uint8_t  present;      /* 1 only for a valid pen_format_id 0x01 sample */
+    uint8_t  format_id;
+    uint32_t x;
+    uint32_t y;
+    uint32_t pressure;
+    uint32_t distance;
+    int8_t   tilt_x;
+    int8_t   tilt_y;
+    uint8_t  buttons;      /* bit0 barrel/stylus, bit1 eraser */
+    uint8_t  battery;
+} TB_PEN_SAMPLE;
+
+/* Windows HID pen report: report id + flags + X + Y + pressure + scan time = 10 bytes.
+ * The shared HID queue slot is HID_TOUCH_REPORT_LEN (10) so pen and finger
+ * reports are the same size and need no queue layout changes. */
+#define TBT_PEN_REPORT_ID        4u
+#define TBT_PEN_REPORT_LEN       10u
+#define TBT_PEN_FLAG_TIP         0x01u  /* Tip Switch  */
+#define TBT_PEN_FLAG_INRANGE     0x02u  /* In Range    */
+#define TBT_PEN_FLAG_BARREL      0x04u  /* Barrel Switch */
+#define TBT_PEN_FLAG_ERASER      0x08u  /* Eraser      */
+
+/* Parse pt[66..79]. Returns 1 for a valid coordinate sample, 0 otherwise.
+ * On 0xFF / 0xF0 / 0xF1 / unknown format or out-of-range X/Y the sample is
+ * marked not present; field values are still filled for telemetry. */
+static inline uint8_t TbTouchPenParse(const uint8_t *pt, TB_PEN_SAMPLE *s) {
+    uint32_t x, y, p;
+    uint8_t fmt = pt[NVT_PEN_DATA_OFFSET];
+
+    s->format_id = fmt;
+    s->present   = 0u;
+    s->x = 0u;
+    s->y = 0u;
+    s->pressure = 0u;
+    s->distance = 0u;
+    s->tilt_x = 0;
+    s->tilt_y = 0;
+    s->buttons = 0u;
+    s->battery = 0u;
+    if (fmt != NVT_PEN_FORMAT_COORD) return 0u;
+
+    x = ((uint32_t)pt[67] << 8) | (uint32_t)pt[68];
+    y = ((uint32_t)pt[69] << 8) | (uint32_t)pt[70];
+    p = ((uint32_t)pt[71] << 8) | (uint32_t)pt[72];
+    s->x = x;
+    s->y = y;
+    s->pressure = (p > NVT_PEN_PRESSURE_MAX) ? NVT_PEN_PRESSURE_MAX : p;
+    s->tilt_x = (int8_t)pt[73];
+    s->tilt_y = (int8_t)pt[74];
+    s->distance = ((uint32_t)pt[75] << 8) | (uint32_t)pt[76];
+    s->buttons = (uint8_t)(pt[77] & 0x03u);
+    s->battery = pt[78];
+    if (x > NVT_PEN_MAX_WIDTH || y > NVT_PEN_MAX_HEIGHT) return 0u;
+    s->present = 1u;
+    return 1u;
+}
+
+/* Linux reports BTN_TOOL_PEN = !!distance || !!pressure and BTN_TOUCH = !!pressure. */
+static inline uint8_t TbTouchPenInRange(const TB_PEN_SAMPLE *s) {
+    return (s->present && (s->distance != 0u || s->pressure != 0u)) ? 1u : 0u;
+}
+
+/* Build the 10-byte HID pen report.  s == 0 builds an all-zero release report. */
+static inline void TbTouchBuildPenReport(const TB_PEN_SAMPLE *s, uint16_t scanTime,
+                                         uint8_t rpt[TBT_PEN_REPORT_LEN]) {
+    uint8_t flags = 0u;
+    uint32_t x = 0u, y = 0u, pressure = 0u;
+
+    if (s != 0) {
+        x = s->x;
+        y = s->y;
+        pressure = s->pressure;
+        if (s->present && s->pressure != 0u) flags |= TBT_PEN_FLAG_TIP;
+        if (TbTouchPenInRange(s)) flags |= TBT_PEN_FLAG_INRANGE;
+        if (s->buttons & 0x01u) flags |= TBT_PEN_FLAG_BARREL;
+        if (s->buttons & 0x02u) flags |= TBT_PEN_FLAG_ERASER;
+    }
+    rpt[0] = (uint8_t)TBT_PEN_REPORT_ID;
+    rpt[1] = flags;
+    rpt[2] = (uint8_t)(x & 0xFFu);
+    rpt[3] = (uint8_t)((x >> 8) & 0xFFu);
+    rpt[4] = (uint8_t)(y & 0xFFu);
+    rpt[5] = (uint8_t)((y >> 8) & 0xFFu);
+    rpt[6] = (uint8_t)(pressure & 0xFFu);
+    rpt[7] = (uint8_t)((pressure >> 8) & 0xFFu);
+    rpt[8] = (uint8_t)(scanTime & 0xFFu);
+    rpt[9] = (uint8_t)((scanTime >> 8) & 0xFFu);
+}
+
 /* Rate-limited TouchBoost trigger for tb710pep (\Callback\Tb710PepBoost):
  * fire immediately on finger-down, then at most every 100 ms while moving. */
 #define TOUCH_BOOST_MIN_INTERVAL_US 100000ULL

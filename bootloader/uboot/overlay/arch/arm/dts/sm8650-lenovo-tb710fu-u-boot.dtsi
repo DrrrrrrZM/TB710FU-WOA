@@ -20,3 +20,43 @@
 		};
 	};
 };
+
+/*
+ * Power the Pogo keyboard cover from U-Boot before handing off to Windows.
+ *
+ * The Linux lenovo_keyboard driver votes the same two PM8550B RPMh rails:
+ *   vreg_l1b_1p8 = LDO1B = 1.8 V
+ *   vreg_l8b_1p8 = LDO8B = 3.296 V (8 mV selector step just under 3.3 V)
+ * These nodes are also present in the appended TB710FU DTB so U-Boot's
+ * regulator uclass can autoprobe them via regulator-boot-on and apply the
+ * min/max voltage and HPM initial mode. Resource addresses come from the AOP
+ * command DB (ldo1b/ldo8b), not hard-coded values here.
+ *
+ * On the tested T5-supplied baseline-U-Boot candidate, U-Boot and Windows
+ * booted successfully and the U-Boot shell reported both rails enabled at
+ * 1.800 V / 3.296 V in HPM mode. Older rebuilt-U-Boot candidates had separate
+ * boot failures; this DTB route is specifically meant to be paired with the
+ * intact, known-good baseline U-Boot code. See drivers/tb710pogo/T5_POWER.md.
+ */
+&apps_rsc {
+	regulators-0 {
+		compatible = "qcom,pm8550-rpmh-regulators";
+		qcom,pmic-id = "b";
+
+		vreg_l1b_1p8: ldo1 {
+			regulator-name = "vreg_l1b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
+		};
+
+		vreg_l8b_1p8: ldo8 {
+			regulator-name = "vreg_l8b_1p8";
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3296000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
+		};
+	};
+};
