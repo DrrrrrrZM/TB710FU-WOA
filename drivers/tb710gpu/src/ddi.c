@@ -403,6 +403,7 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
 {
     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
 
+    HwTeardownBegin();
     LogPrint("StopDevice (track=%ld/%ld pending=%ld)\n",
              InterlockedCompareExchange(&g_TrackSubmits, 0, 0),
              InterlockedCompareExchange(&g_TrackCompletes, 0, 0),
@@ -452,7 +453,7 @@ static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
     BOOLEAN queueDpc = FALSE;
     UNREFERENCED_PARAMETER(Msg);
     if (HwIsr(&queueDpc)) {
-        if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
+        if (queueDpc && !HwTeardownInProgress() && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
             a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
         }
         return TRUE;
@@ -504,6 +505,7 @@ static VOID TgResetDevice(const PVOID Ctx)
 
 static VOID TgUnload(VOID)
 {
+    HwTeardownBegin();
     LogPrint("DriverUnload\n");
     HwBindInterruptLock(NULL);
     DispStop();
@@ -2175,15 +2177,18 @@ static NTSTATUS APIENTRY TgCollectDbgInfo(const HANDLE hAdapter, const DXGKARG_C
              boCount, boBytes / 1024ULL, dnBytes / 1024ULL);
     if (A != NULL && A->pBuffer != NULL && A->BufferSize > 0u) {
         CHAR summary[512];
+        CHAR diag[256];
         SIZE_T len = 0;
         RtlZeroMemory(summary, sizeof(summary));
+        diag[0] = '\0';
+        DispDiagTdrState(diag, sizeof(diag));
         (void)RtlStringCbPrintfA(summary, sizeof(summary),
-            "Adreno740 TDR: split=%u wedged=%u done=%u last=%u faults=%u block=%s fsr=0x%x far=0x%llx fsynr0=0x%x fsynr1=0x%x uche=0x%x rbbm=0x%x rptr=0x%x asid=%u ttbr0=0x%llx bos=%u liveKB=%llu dnKB=%llu\n",
+            "Adreno740 TDR: split=%u wedged=%u done=%u last=%u faults=%u block=%s fsr=0x%x far=0x%llx fsynr0=0x%x fsynr1=0x%x uche=0x%x rbbm=0x%x rptr=0x%x asid=%u ttbr0=0x%llx bos=%u liveKB=%llu dnKB=%llu %s\n",
             HwSplitPagetables() ? 1u : 0u, HwWedged() ? 1u : 0u,
             HwCompletedFence(), HwLastSubmittedFence(), fi.Count,
             fi.BlockName, fi.Fsr, fi.Far, fi.Fsynr0, fi.Fsynr1, fi.UcheClientPf,
             fi.RbbmStatus, fi.CpRptr, (ULONG)fi.ActiveAsid, fi.ActiveTtbr0,
-            boCount, boBytes / 1024ULL, dnBytes / 1024ULL);
+            boCount, boBytes / 1024ULL, dnBytes / 1024ULL, diag);
         if (NT_SUCCESS(RtlStringCbLengthA(summary, sizeof(summary), &len)) && len > 0) {
             SIZE_T copy = (len < A->BufferSize) ? len : A->BufferSize;
             RtlCopyMemory(A->pBuffer, summary, copy);
