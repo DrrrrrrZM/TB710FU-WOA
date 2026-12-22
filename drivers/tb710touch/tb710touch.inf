@@ -5,7 +5,7 @@ Class=HIDClass
 ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider=%ProviderString%
 CatalogFile=tb710touch.cat
-DriverVer=12/13/2026,1.0.0.5
+DriverVer=12/15/2026,1.0.0.6
 
 [DestinationDirs]
 Tb710Touch.Files = 12
@@ -42,5 +42,5 @@ ServiceBinary = %12%\tb710touch.sys
 ProviderString   = "TB710FU-WOA"
 ManufacturerName = "Lenovo TB710FU"
 DiskName         = "TB710FU Novatek NT36532 Touch Driver Disk"
-DeviceName       = "Novatek NT36532 Multi-Touch Screen (TB710FU)"
+DeviceName       = "Novatek NT36532 Multi-Touch Screen + Active Pen (TB710FU)"
 ServiceName      = "TB710FU Novatek NT36532 Touch Screen Driver"

@@ -56,7 +56,13 @@
 #define HID_REPORT_ID_TOUCH       1u
 #define HID_REPORT_ID_MAXCOUNT    2u
 #define HID_REPORT_ID_THQA        3u
+#define HID_REPORT_ID_PEN         4u
 #define HID_TOUCH_REPORT_LEN      10u
+
+_Static_assert(TBT_PEN_REPORT_LEN == HID_TOUCH_REPORT_LEN,
+               "pen and touch HID reports must share the queue slot size");
+_Static_assert(TBT_PEN_REPORT_ID == HID_REPORT_ID_PEN,
+               "pen HID descriptor report id must match the pen report builder");
 
 #define MAX_PENDING_IRPS          16u
 #define REPORT_QUEUE_CAP          64u
@@ -150,7 +156,65 @@ static const UCHAR g_HidReportDesc[] = {
     0x75, 0x08,                         /*   Report Size (8) */
     0x96, 0x00, 0x01,                   /*   Report Count (256) */
     0xB1, 0x02,                         /*   Feature (Data, Var, Abs) */
-    0xC0                                /* End Collection (Application) */
+    0xC0,                               /* End Collection (Touch Screen) */
+    /* ---- Second top-level collection: Pen (report ID 4) ----
+     * 10-byte input report (HID_TOUCH_REPORT_LEN, shared queue slot):
+     *   [0] report id 4, [1] flags, [2..3] X, [4..5] Y, [6..7] pressure,
+     *   [8..9] scan time.  Field bit order is the declaration order below. */
+    0x05, 0x0D,                         /* Usage Page (Digitizers) */
+    0x09, 0x02,                         /* Usage (Pen) */
+    0xA1, 0x01,                         /* Collection (Application) */
+    0x85, HID_REPORT_ID_PEN,            /*   Report ID (4) */
+    0x09, 0x20,                         /*   Usage (Stylus) */
+    0xA1, 0x00,                         /*   Collection (Physical) */
+    0x09, 0x42,                         /*     Usage (Tip Switch) */
+    0x09, 0x32,                         /*     Usage (In Range) */
+    0x09, 0x44,                         /*     Usage (Barrel Switch) */
+    0x09, 0x45,                         /*     Usage (Eraser) */
+    0x15, 0x00,                         /*     Logical Minimum (0) */
+    0x25, 0x01,                         /*     Logical Maximum (1) */
+    0x75, 0x01,                         /*     Report Size (1) */
+    0x95, 0x04,                         /*     Report Count (4) */
+    0x81, 0x02,                         /*     Input (Data, Var, Abs) */
+    0x75, 0x01,                         /*     Report Size (1) */
+    0x95, 0x04,                         /*     Report Count (4) - padding */
+    0x81, 0x03,                         /*     Input (Const, Var, Abs) */
+    0x05, 0x01,                         /*     Usage Page (Generic Desktop) */
+    0x09, 0x30,                         /*     Usage (X) */
+    0x55, 0x0E,                         /*     Unit Exponent (-2: 0.1 mm) */
+    0x65, 0x11,                         /*     Unit (SI Linear: cm) */
+    0x35, 0x00,                         /*     Physical Minimum (0) */
+    0x46, 0x56, 0x09,                   /*     Physical Maximum (2390) */
+    0x15, 0x00,                         /*     Logical Minimum (0) */
+    0x26, 0x00, 0x7D,                   /*     Logical Maximum (32000) */
+    0x75, 0x10,                         /*     Report Size (16) */
+    0x95, 0x01,                         /*     Report Count (1) */
+    0x81, 0x02,                         /*     Input (Data, Var, Abs) */
+    0x09, 0x31,                         /*     Usage (Y) */
+    0x46, 0xD6, 0x05,                   /*     Physical Maximum (1494) */
+    0x26, 0x20, 0x4E,                   /*     Logical Maximum (20000) */
+    0x81, 0x02,                         /*     Input (Data, Var, Abs) */
+    0x05, 0x0D,                         /*     Usage Page (Digitizers) */
+    0x09, 0x30,                         /*     Usage (Tip Pressure) */
+    0x15, 0x00,                         /*     Logical Minimum (0) */
+    0x26, 0xFF, 0x0F,                   /*     Logical Maximum (4095) */
+    0x75, 0x10,                         /*     Report Size (16) */
+    0x95, 0x01,                         /*     Report Count (1) */
+    0x81, 0x02,                         /*     Input (Data, Var, Abs) */
+    0x55, 0x0C,                         /*     Unit Exponent (-4: 100 us) */
+    0x66, 0x01, 0x10,                   /*     Unit (SI Linear: Seconds) */
+    0x35, 0x00,                         /*     Physical Minimum (0) */
+    0x45, 0x00,                         /*     Physical Maximum (0) */
+    0x09, 0x56,                         /*     Usage (Scan Time) */
+    0x15, 0x00,                         /*     Logical Minimum (0) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00,       /*     Logical Maximum (65535) */
+    0x75, 0x10,                         /*     Report Size (16) */
+    0x95, 0x01,                         /*     Report Count (1) */
+    0x81, 0x02,                         /*     Input (Data, Var, Abs) */
+    0x55, 0x00,                         /*     Unit Exponent (0) */
+    0x65, 0x00,                         /*     Unit (None) */
+    0xC0,                               /*   End Collection (Stylus) */
+    0xC0                                /* End Collection (Pen) */
 };
 
 /* Standard Microsoft Windows 8/10/11 THQA certification blob (256 bytes) */
@@ -215,6 +279,7 @@ typedef struct _TOUCH_DEV_EXT {
     UCHAR          FwVer;
     UCHAR          FwVerInv;
     UCHAR          IsCascade;
+    UCHAR          PenEnabled;
     ULONG          FlashOkCount;
     ULONG          FlashFailCount;
     ULONG          SpiErrors;
@@ -666,6 +731,43 @@ static BOOLEAN NvtSetCharger(PTOUCH_DEV_EXT E, BOOLEAN chargerOn, BOOLEAN quick,
     return ok && (quick || rb == 0x00u);
 }
 
+/* Write NT36532 active-pen enable command (0x7B, sub-cmd 0x01) to
+ * EVENT_MAP_HOST_CMD (0x50).  Exact port of Linux nvt_support_pen_set():
+ * 3-byte write {0x50, 0x7B, 0x01}, 20 ms settle, poll 0x50 until FW clears
+ * it to 0x00, up to 5 attempts.  A full firmware (re)load clears FW RAM, so
+ * this must be re-issued after every NvtDownloadFirmware(). */
+#define NVT_PEN_CMD_TRIES 5u
+
+static BOOLEAN NvtSupportPenSet(PTOUCH_DEV_EXT E, UCHAR status) {
+    UCHAR rb = 0xFFu;
+    BOOLEAN ok = FALSE;
+
+    if (!NvtSetPage(E, NVT_EVENT_BUF_ADDR | NVT_EVENT_HOST_CMD)) return FALSE;
+
+    for (ULONG t = 0u; t < NVT_PEN_CMD_TRIES; t++) {
+        UCHAR wbuf[3];
+        wbuf[0] = NVT_EVENT_HOST_CMD;
+        wbuf[1] = NVT_CMD_SUPPORT_PEN;
+        wbuf[2] = status;
+        if (!NvtSpiWrite(E, wbuf, 3u)) {
+            ok = FALSE;
+            break;
+        }
+        ok = TRUE;
+        DelayMs(20);
+        UCHAR rbuf[2];
+        rbuf[0] = NVT_EVENT_HOST_CMD;
+        rbuf[1] = 0xFFu;
+        if (NvtSpiRead(E, rbuf, 2u)) {
+            rb = rbuf[1];
+            if (rb == 0x00u) break;
+        }
+    }
+
+    NvtSetPage(E, NVT_EVENT_BUF_ADDR);
+    return ok && (rb == 0x00u);
+}
+
 static BOOLEAN NvtCheckChipId(PTOUCH_DEV_EXT E) {
     UCHAR buf[8];
     for (ULONG retry = 0; retry < 5u; retry++) {
@@ -908,6 +1010,9 @@ static BOOLEAN NvtBootAndFlash(PTOUCH_DEV_EXT E) {
         E->FlashFailCount++;
         return FALSE;
     }
+    /* Enable active pen after every FW (re)load; FW RAM is cleared by the reload. */
+    E->PenEnabled = NvtSupportPenSet(E, 0x01u) ? 1u : 0u;
+    TLOG("NT36532 pen enable=%u\n", E->PenEnabled);
     E->FlashOkCount++;
     return TRUE;
 }
@@ -975,6 +1080,16 @@ static VOID TouchPushHidReport(PTOUCH_DEV_EXT E, const UCHAR rpt[HID_TOUCH_REPOR
             irpToComplete->IoStatus.Information = 0;
         }
         IofCompleteRequest(irpToComplete, IO_MOUSE_INCREMENT);
+    }
+}
+
+/* Emit one out-of-range pen report (all-zero flags/X/Y/pressure). */
+static VOID TouchReleasePen(PTOUCH_DEV_EXT E, BOOLEAN *penInRange) {
+    if (penInRange != NULL && *penInRange) {
+        UCHAR rpt[HID_TOUCH_REPORT_LEN];
+        TbTouchBuildPenReport((const TB_PEN_SAMPLE *)0, 0u, rpt);
+        TouchPushHidReport(E, rpt);
+        *penInRange = FALSE;
     }
 }
 
@@ -1056,6 +1171,7 @@ static VOID TouchThread(PVOID Ctx) {
     ULONG chgLogs = 0;
     LONG  appliedCharger = -1;
     BOOLEAN anyDown = FALSE;
+    BOOLEAN penInRange = FALSE;
     ULONGLONG lastReadQpc = 0;
     ULONGLONG lastEventQpc = 0;
     ULONGLONG lastHealthQpc = 0;
@@ -1083,7 +1199,7 @@ static VOID TouchThread(PVOID Ctx) {
     KeQueryPerformanceCounter(&freq);
     if (freq.QuadPart <= 0) freq.QuadPart = 19200000LL;
 
-    LogAppendStr(E, "TB710FU NT36532 touch driver v1.0.0.5 start (TouchBoost PEP link)\r\n");
+    LogAppendStr(E, "TB710FU NT36532 touch driver v1.0.0.6 start (TouchBoost PEP link, active pen)\r\n");
 
     if (!SeReinit(E, 2u)) {
         LogAppendStr(E, "SeReinit failed!\r\n");
@@ -1103,6 +1219,7 @@ static VOID TouchThread(PVOID Ctx) {
         LogAppendStr(E, " fw=0x"); LogAppendHex(E, E->FwVer, 2);
         LogAppendStr(E, " sclkDiv="); LogAppendHex(E, E->SclkDiv, 1);
         LogAppendStr(E, " hiRes="); LogAppendDec(E, E->PollTimer != NULL ? 1u : 0u);
+        LogAppendStr(E, " pen="); LogAppendDec(E, E->PenEnabled);
         LogAppendStr(E, "\r\n");
         Gpio162ConfigureEdgeLatch(E, TRUE);
     } else {
@@ -1130,6 +1247,7 @@ static VOID TouchThread(PVOID Ctx) {
                 anyDown = FALSE;
                 pllPeriodUs = 0u;
             }
+            TouchReleasePen(E, &penInRange);
             if (E->FlashOkCount > 0u) {
                 /* Put NT36532 touch MCU into Deep Sleep (0x11) while display is off (Linux nvt_ts_suspend). */
                 (void)NvtWriteAddr(E, NVT_EVENT_BUF_ADDR | NVT_EVENT_HOST_CMD, 0x11u);
@@ -1281,6 +1399,7 @@ static VOID TouchThread(PVOID Ctx) {
                 lastHealthQpc = scanQpc;
                 if (!NvtGetFwInfo(E)) {
                     TLOG("NT36532 idle health check failed, reflashing\n");
+                    TouchReleasePen(E, &penInRange);
                     SeReinit(E, E->SclkDiv);
                     if (NvtBootAndFlash(E)) {
                         Gpio162ConfigureEdgeLatch(E, FALSE);
@@ -1330,6 +1449,7 @@ static VOID TouchThread(PVOID Ctx) {
                     TouchReleaseAllContacts(E, prevDown, prevX, prevY, scanQpc, (ULONGLONG)freq.QuadPart);
                     anyDown = FALSE;
                 }
+                TouchReleasePen(E, &penInRange);
                 if (fkind == TOUCH_FRAME_WDT_FE) {
                     NvtClearAciError(E);
                 }
@@ -1363,6 +1483,7 @@ static VOID TouchThread(PVOID Ctx) {
                         TouchReleaseAllContacts(E, prevDown, prevX, prevY, scanQpc, (ULONGLONG)freq.QuadPart);
                         anyDown = FALSE;
                     }
+                    TouchReleasePen(E, &penInRange);
                     SeReinit(E, E->SclkDiv);
                     if (NvtBootAndFlash(E)) {
                         Gpio162ConfigureEdgeLatch(E, FALSE);
@@ -1529,6 +1650,7 @@ static VOID TouchThread(PVOID Ctx) {
             lastHealthQpc = scanQpc;
             if (!NvtGetFwInfo(E)) {
                 TLOG("NT36532 idle health check failed, reflashing\n");
+                TouchReleasePen(E, &penInRange);
                 SeReinit(E, E->SclkDiv);
                 if (NvtBootAndFlash(E)) {
                     Gpio162ConfigureEdgeLatch(E, FALSE);
@@ -1536,6 +1658,29 @@ static VOID TouchThread(PVOID Ctx) {
                 }
             } else {
                 NvtSetPage(E, NVT_EVENT_BUF_ADDR);
+            }
+        }
+
+        /* ---- Active pen payload (pt[66..79], parsed from the same 109-byte frame) ----
+         * Report while the pen is in range (distance||pressure) and emit a
+         * single release report when it leaves range or the payload becomes
+         * 0xFF (no pen).  0xF0/0xF1 payloads (pen MAC/id) are ignored. */
+        {
+            TB_PEN_SAMPLE ps;
+            uint8_t pfmt = pt[NVT_PEN_DATA_OFFSET];
+            USHORT penScanTime = TbTouchQpcToScanTime100us(scanQpc, (ULONGLONG)freq.QuadPart);
+            if (TbTouchPenParse(pt, &ps)) {
+                uint8_t inRange = TbTouchPenInRange(&ps);
+                if (inRange || penInRange) {
+                    UCHAR rpt[HID_TOUCH_REPORT_LEN];
+                    TbTouchBuildPenReport(&ps, penScanTime, rpt);
+                    TouchPushHidReport(E, rpt);
+                }
+                penInRange = (inRange != 0u) ? TRUE : FALSE;
+            } else if (pfmt == NVT_PEN_FORMAT_NONE) {
+                if (penInRange) {
+                    TouchReleasePen(E, &penInRange);
+                }
             }
         }
     }
