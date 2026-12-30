@@ -15,13 +15,34 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     env:
-      ADRENO_WDK_WIN: 'C:/Program Files (x86)/Windows Kits/10'
+      ADRENO_WDK_WIN: 'C:/wdk/c'
       ADRENO_WDK_VER: '10.0.26100.0'
       ADRENO_LLVM_DIR: 'C:/llvm-mingw/llvm-mingw-20261117-ucrt-x86_64'
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Cache WDK 10.0.26100.0 ARM64
+        id: wdk-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\wdk
+          key: wdk-arm64-10.0.26100.6584
+
+      - name: Download WDK 10.0.26100.0 ARM64
+        if: steps.wdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'wdk-arm64.nupkg.zip'
+          curl.exe -L --fail --retry 3 --retry-delay 5 -o $zip 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.arm64/10.0.26100.6584/microsoft.windows.wdk.arm64.10.0.26100.6584.nupkg'
+          if ($LASTEXITCODE -ne 0) { throw "WDK download failed: $LASTEXITCODE" }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($hash -ne 'E705B2A63EAB891DEF8F98087666F93E8F21DA8E3B5DEF81A624B83FEF5BDAE9') {
+            throw "WDK package SHA256 mismatch: $hash"
+          }
+          New-Item -ItemType Directory -Force -Path 'C:\wdk' | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath 'C:\wdk' -Force
 
       - name: Verify WDK 10.0.26100.0 ARM64
         shell: pwsh
@@ -45,11 +66,9 @@ jobs:
           if ($missing.Count -gt 0) {
             Write-Host 'Missing WDK paths:'
             $missing | ForEach-Object { Write-Host "  $_" }
-            Write-Host 'Installed Include versions:'
-            Get-ChildItem "$kits/Include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
-            Write-Host 'Installed Lib versions:'
-            Get-ChildItem "$kits/Lib" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
-            throw "WDK $ver (ARM64) is not available on this runner"
+            Get-ChildItem "$kits/Include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  Include/$($_.Name)" }
+            Get-ChildItem "$kits/Lib" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  Lib/$($_.Name)" }
+            throw "WDK $ver (ARM64) package is incomplete"
           }
           Write-Host "WDK $ver ARM64 found"
 
