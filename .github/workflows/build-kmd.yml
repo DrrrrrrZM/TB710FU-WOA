@@ -17,6 +17,7 @@ jobs:
     env:
       ADRENO_WDK_WIN: 'C:/wdk/c'
       ADRENO_WDK_VER: '10.0.26100.0'
+      ADRENO_SDK_SHARED_WIN: 'C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared'
       ADRENO_LLVM_DIR: 'C:/llvm-mingw/llvm-mingw-20261117-ucrt-x86_64'
 
     steps:
@@ -57,7 +58,8 @@ jobs:
             "$kits/Lib/$ver/km/arm64/hal.lib",
             "$kits/Lib/$ver/km/arm64/displib.lib",
             "$kits/Lib/$ver/km/arm64/libcntpr.lib",
-            "$kits/Lib/$ver/km/arm64/bufferoverflowfastfailk.lib"
+            "$kits/Lib/$ver/km/arm64/bufferoverflowfastfailk.lib",
+            "$env:ADRENO_SDK_SHARED_WIN/specstrings.h"
           )
           $missing = @()
           foreach ($p in $required) {

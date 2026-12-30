@@ -6,6 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 WDK_WIN="${ADRENO_WDK_WIN:?ADRENO_WDK_WIN is required}"
 WDK_VER="${ADRENO_WDK_VER:?ADRENO_WDK_VER is required}"
+SDK_SHARED_WIN="${ADRENO_SDK_SHARED_WIN:-C:/Program Files (x86)/Windows Kits/10/Include/$WDK_VER/shared}"
 LLVM_DIR="${ADRENO_LLVM_DIR:?ADRENO_LLVM_DIR is required}"
 CC_WIN="${LLVM_DIR}/bin/clang.exe"
 LLD_WIN="${LLVM_DIR}/bin/lld-link.exe"
@@ -40,6 +41,7 @@ CFLAGS=(
   -I"$ROOT_WIN"
   -isystem "$WDK_WIN/Include/$WDK_VER/km"
   -isystem "$WDK_WIN/Include/$WDK_VER/shared"
+  -isystem "$SDK_SHARED_WIN"
   -isystem "$WDK_WIN/Include/$WDK_VER/km/crt"
 )
 
