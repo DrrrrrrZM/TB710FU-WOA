@@ -9,7 +9,7 @@ WDK_VER="${ADRENO_WDK_VER:?ADRENO_WDK_VER is required}"
 SDK_SHARED_WIN="${ADRENO_SDK_SHARED_WIN:-C:/Program Files (x86)/Windows Kits/10/Include/$WDK_VER/shared}"
 LLVM_DIR="${ADRENO_LLVM_DIR:?ADRENO_LLVM_DIR is required}"
 CC_WIN="${LLVM_DIR}/bin/clang.exe"
-LLD_WIN="${LLVM_DIR}/bin/lld-link.exe"
+LLD_WIN="${LLVM_DIR}/bin/ld.lld.exe"
 SRC="$ROOT/src"
 OUT="${1:-$ROOT/out}"
 
@@ -57,7 +57,7 @@ echo "[AS] smc_arm64.S"
 "$CC_POSIX" --target=aarch64-pc-windows-msvc -c "$SRC_WIN/smc_arm64.S" -o "$OUT_WIN/smc_arm64.obj"
 
 echo "[LD] Adreno750.sys"
-"$LLD_POSIX" /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 \
+"$LLD_POSIX" -flavor link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 \
   /BASE:0x1C0000000 /DYNAMICBASE /HIGHENTROPYVA /FIXED:NO /NXCOMPAT \
   /TSAWARE:NO /INTEGRITYCHECK /INCREMENTAL:NO /MERGE:.rdata=.text \
   /ENTRY:GsDriverEntry \
