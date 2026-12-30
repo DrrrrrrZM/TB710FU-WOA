@@ -135,6 +135,7 @@ static ULONG                    g_LutR[256];
 static ULONG                    g_LutG[256];
 static ULONG                    g_LutB[256];
 static ULONG                    g_LutRowBuf[4096];
+static ULONG                    g_ScaleRowBuf[TB710_QSEED_SRC_W];
 static ULONG                    g_RotTile[32][32];
 static volatile LONG            g_ActiveRotation = (LONG)D3DKMDT_VPPR_IDENTITY;
 static UINT                     g_HwPanelHz = 0;
@@ -2310,10 +2311,17 @@ static BOOLEAN DispQseedProgramScaledPipesLocked(
         }
         return FALSE;
     }
-    /* A rotated desktop is composed by DWM into the landscape 1600x1000
-     * source surface (WDDM smooth rotation), so QSEED4 still only has to do
-     * the 2x upscale. Do not reject the frame because a path rotation is
-     * pinned. */
+    if (a740_rot_needs_sw_transform(
+            (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
+            SrcW, SrcH, panelW, panelH) != 0u) {
+        DispDiagQseedReject(3u);
+        if (s_QseedRejectLog < 32u) {
+            s_QseedRejectLog++;
+            LogPrint("disp: DIAG QSEED reject rotation rot=%ld\n",
+                     InterlockedCompareExchange(&g_ActiveRotation, 0, 0));
+        }
+        return FALSE;
+    }
 
     stepX = (ULONG)(((uint64_t)SrcW << 21) / (uint64_t)panelW);
     stepY = (ULONG)(((uint64_t)SrcH << 21) / (uint64_t)panelH);
@@ -2624,7 +2632,7 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
         }
         return FALSE;
     }
-    if (!diagScaled && a740_rot_needs_sw_transform(
+    if (a740_rot_needs_sw_transform(
             (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
             Al->Desc.width ? Al->Desc.width : CopyW,
             Al->Desc.height ? Al->Desc.height : CopyH,
@@ -3042,8 +3050,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
             InterlockedExchange64(&g_ModeSwitchHoldUntilQpc, 0);
         }
     }
-    if (!(Al->Desc.width == TB710_QSEED_SRC_W && Al->Desc.height == TB710_QSEED_SRC_H) &&
-        a740_rot_needs_sw_transform(
+    if (a740_rot_needs_sw_transform(
             (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
             Al->Desc.width, Al->Desc.height,
             g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH,
@@ -3426,25 +3433,30 @@ VOID DispScanoutWork(VOID)
                 ULONG rawW = al->Desc.width ? al->Desc.width : (a740_rot_is_portrait(activeRot) ? fbH : fbW);
                 ULONG rawH = al->Desc.height ? al->Desc.height : (a740_rot_is_portrait(activeRot) ? fbW : fbH);
                 ULONG swRot = a740_rot_needs_sw_transform(activeRot, rawW, rawH, fbW, fbH);
+                BOOLEAN isScaled2x = (al->Desc.width == TB710_QSEED_SRC_W &&
+                                      al->Desc.height == TB710_QSEED_SRC_H);
 
-                /*
-                 * A 1600x1000 primary must only reach the panel through the
-                 * QSEED4 path. If that path was unavailable, do not copy the
-                 * smaller surface 1:1 into the top-left of the 3200x2000
-                 * framebuffer.
-                 */
-                if (al->Desc.width == TB710_QSEED_SRC_W &&
-                    al->Desc.height == TB710_QSEED_SRC_H) {
+                if (isScaled2x) {
+                    /* WDDM Smooth Rotation: DWM has already rotated the desktop
+                     * into this landscape 1600x1000 primary. The QSEED4 direct
+                     * path needs a contiguous BO; after a rotation Windows may
+                     * present a page-table-backed primary (PtMdl/PtVa only).
+                     * Fall back to a CPU 2x upscale into the native framebuffer
+                     * instead of leaving the panel without a new frame. */
+                    swRot = 0u;
                     InterlockedIncrement(&g_DiagFallback);
                     if (s_ScaledFallbackLog < 32u) {
                         s_ScaledFallbackLog++;
-                        LogPrint("disp: DIAG SCANOUT 1600 fallback skipped al=%p src=%p\n", al, src);
+                        LogPrint("disp: DIAG SCANOUT 1600 CPU 2x fallback al=%p rot=%ld src=%p\n",
+                                 al, (LONG)activeRot, src);
                     }
-                    if (tmpMdl != NULL) {
-                        GartUnmapVa(src, tmpMdl);
+                    if (InterlockedCompareExchange(&g_QseedScaledActive, 0, 0) != 0) {
+                        while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
+                            KeStallExecutionProcessor(1u);
+                        }
+                        DispQseedRestoreNativePipesLocked();
+                        InterlockedExchange(&g_DirectFlipBusy, 0);
                     }
-                    KeReleaseMutex(&g_ScanLock, FALSE);
-                    return;
                 }
 
                 if (swRot != 0u) {
@@ -3467,7 +3479,20 @@ VOID DispScanoutWork(VOID)
                     BOOLEAN needRevert = (BOOLEAN)(g_LastDirectPa != 0ULL);
                     BOOLEAN forceAll = g_ShadowDirty;
                     BOOLEAN isRgba = (al->Desc.format == 32u);
+                    BOOLEAN scale2x = (BOOLEAN)(isScaled2x &&
+                                                 fbW == TB710_QSEED_PANEL_W &&
+                                                 fbH == TB710_QSEED_PANEL_H &&
+                                                 copyW == TB710_QSEED_SRC_W &&
+                                                 copyH == TB710_QSEED_SRC_H);
                     SIZE_T rowBytes = (SIZE_T)copyW * 4u;
+
+                    if (isScaled2x && !scale2x) {
+                        if (tmpMdl != NULL) {
+                            GartUnmapVa(src, tmpMdl);
+                        }
+                        KeReleaseMutex(&g_ScanLock, FALSE);
+                        return;
+                    }
 
                     if (isRgba != g_LastScanRgba) {
                         forceAll = TRUE;
@@ -3482,6 +3507,36 @@ VOID DispScanoutWork(VOID)
                             forceAll ? 1 : 0, isRgba ? 1 : 0, g_LutActive ? 1 : 0,
                             (const uint32_t *)g_LutR, (const uint32_t *)g_LutG, (const uint32_t *)g_LutB,
                             (uint32_t (*)[32])g_RotTile);
+                    } else if (scale2x) {
+                        for (row = 0; row < copyH; row++) {
+                            const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
+                            PULONG dst0 = (PULONG)((PUCHAR)g_FbVa +
+                                                   (SIZE_T)(row * 2u) * g_PostInfo.Pitch);
+                            PULONG dst1 = (PULONG)((PUCHAR)g_FbVa +
+                                                   (SIZE_T)(row * 2u + 1u) * g_PostInfo.Pitch);
+                            ULONG x;
+
+                            if (isRgba) {
+                                if (g_LutActive) {
+                                    CopyRowRgbaWithLut(g_ScaleRowBuf, (const ULONG *)srcRow, copyW);
+                                } else {
+                                    CopyRowRgbaToBgra(g_ScaleRowBuf, (const ULONG *)srcRow, copyW);
+                                }
+                            } else if (g_LutActive) {
+                                CopyRowWithLut(g_ScaleRowBuf, (const ULONG *)srcRow, copyW);
+                            } else {
+                                RtlCopyMemory(g_ScaleRowBuf, srcRow, rowBytes);
+                            }
+                            for (x = 0; x < copyW; x++) {
+                                ULONG p = g_ScaleRowBuf[x];
+                                dst0[x * 2u] = p;
+                                dst0[x * 2u + 1u] = p;
+                                dst1[x * 2u] = p;
+                                dst1[x * 2u + 1u] = p;
+                            }
+                            dirtyRows += 2u;
+                        }
+                        g_ShadowDirty = TRUE;
                     } else {
                         for (row = 0; row < copyH; row++) {
                             const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
