@@ -2284,9 +2284,10 @@ static BOOLEAN DispQseedProgramScaledPipesLocked(
     InterlockedIncrement(&g_DiagQenter);
     if (s_QseedEnterLog < 32u) {
         s_QseedEnterLog++;
-        LogPrint("disp: DIAG QSEED enter al=%p src=%ux%u pitch=%u base=0x%x saved=%u pipes=%u panel=%ux%u\n",
+        LogPrint("disp: DIAG QSEED enter al=%p src=%ux%u pitch=%u base=0x%x saved=%u pipes=%u panel=%ux%u rot=%ld\n",
                  Al, SrcW, SrcH, SrcPitch, BasePa, (ULONG)g_PipeSavedCfgValid,
-                 g_ScanPipeCount, g_PostInfo.Width, g_PostInfo.Height);
+                 g_ScanPipeCount, g_PostInfo.Width, g_PostInfo.Height,
+                 InterlockedCompareExchange(&g_ActiveRotation, 0, 0));
     }
     if (!g_PipeSavedCfgValid || g_ScanPipeCount != TB710_QSEED_PIPE_COUNT ||
         Al == NULL || SrcPitch < SrcW * 4u ||
@@ -2309,17 +2310,10 @@ static BOOLEAN DispQseedProgramScaledPipesLocked(
         }
         return FALSE;
     }
-    if (a740_rot_needs_sw_transform(
-            (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
-            SrcW, SrcH, panelW, panelH) != 0u) {
-        DispDiagQseedReject(3u);
-        if (s_QseedRejectLog < 32u) {
-            s_QseedRejectLog++;
-            LogPrint("disp: DIAG QSEED reject rotation rot=%ld\n",
-                     InterlockedCompareExchange(&g_ActiveRotation, 0, 0));
-        }
-        return FALSE;
-    }
+    /* A rotated desktop is composed by DWM into the landscape 1600x1000
+     * source surface (WDDM smooth rotation), so QSEED4 still only has to do
+     * the 2x upscale. Do not reject the frame because a path rotation is
+     * pinned. */
 
     stepX = (ULONG)(((uint64_t)SrcW << 21) / (uint64_t)panelW);
     stepY = (ULONG)(((uint64_t)SrcH << 21) / (uint64_t)panelH);
@@ -2630,7 +2624,7 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
         }
         return FALSE;
     }
-    if (a740_rot_needs_sw_transform(
+    if (!diagScaled && a740_rot_needs_sw_transform(
             (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
             Al->Desc.width ? Al->Desc.width : CopyW,
             Al->Desc.height ? Al->Desc.height : CopyH,
@@ -3048,7 +3042,8 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
             InterlockedExchange64(&g_ModeSwitchHoldUntilQpc, 0);
         }
     }
-    if (a740_rot_needs_sw_transform(
+    if (!(Al->Desc.width == TB710_QSEED_SRC_W && Al->Desc.height == TB710_QSEED_SRC_H) &&
+        a740_rot_needs_sw_transform(
             (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
             Al->Desc.width, Al->Desc.height,
             g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH,
@@ -3328,8 +3323,7 @@ VOID DispScanoutWork(VOID)
         /*
          * If Windows selected the native 3200x2000 source mode again after a
          * QSEED4 1600x1000 session, restore the boot SSPP configuration before
-         * the CPU fallback can be reached (for example while rotated, when the
-         * zero-copy path intentionally declines the frame).
+         * the CPU fallback can be reached.
          */
         if (al->Desc.width == (g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH) &&
             al->Desc.height == (g_PostInfo.Height ? g_PostInfo.Height : TB710_FB_HEIGHT) &&
@@ -3435,10 +3429,9 @@ VOID DispScanoutWork(VOID)
 
                 /*
                  * A 1600x1000 primary must only reach the panel through the
-                 * QSEED4 path.  If that path was unavailable (for example the
-                 * display was rotated, which the QSEED4 path currently
-                 * rejects), do not copy the smaller surface 1:1 into the
-                 * top-left of the 3200x2000 framebuffer.
+                 * QSEED4 path. If that path was unavailable, do not copy the
+                 * smaller surface 1:1 into the top-left of the 3200x2000
+                 * framebuffer.
                  */
                 if (al->Desc.width == TB710_QSEED_SRC_W &&
                     al->Desc.height == TB710_QSEED_SRC_H) {
@@ -5287,13 +5280,9 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
                 RtlZeroMemory(&p.ContentTransformation.RotationSupport, sizeof(p.ContentTransformation.RotationSupport));
                 if (path->VidPnTargetId == 0u) {
                     UINT supMask = a740_rot_support_mask(hasPinnedSrc ? 1 : 0, pinnedSrcW, pinnedSrcH);
-                    /* The QSEED4 scaled path is identity-rotation only.  Do not
-                     * offer 90/180/270 while a 1600x1000 source mode is pinned. */
-                    if (hasPinnedSrc &&
-                        pinnedSrcW == TB710_QSEED_SRC_W &&
-                        pinnedSrcH == TB710_QSEED_SRC_H) {
-                        supMask &= A740_ROT_SUP_IDENTITY;
-                    }
+                    /* With WDDM smooth rotation DWM pre-rotates the desktop;
+                     * the QSEED4 scaled path can still upscale the 1600x1000
+                     * primary for all four orientations. */
                     p.ContentTransformation.RotationSupport.Identity  = (supMask & A740_ROT_SUP_IDENTITY) ? 1u : 0u;
                     p.ContentTransformation.RotationSupport.Rotate90  = (supMask & A740_ROT_SUP_90)       ? 1u : 0u;
                     p.ContentTransformation.RotationSupport.Rotate180 = (supMask & A740_ROT_SUP_180)      ? 1u : 0u;
