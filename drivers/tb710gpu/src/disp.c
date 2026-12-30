@@ -9,8 +9,28 @@
 #include "adreno740.h"
 #include "disp_flip_sync.h"
 #include "disp_rotate.h"
+#include "disp_qseed.h"
 
 #include "../mdp_scanout.h"
+#ifndef TB710_QSEED_ENABLE
+#define TB710_QSEED_ENABLE 1
+#endif
+
+#define TB710_DIAG_CTL_LAYER0      0x000u
+#define TB710_DIAG_CTL_LAYER1      0x004u
+#define TB710_DIAG_CTL_EXT0        0x040u
+#define TB710_DIAG_CTL_EXT1        0x044u
+#define TB710_DIAG_CTL_EXT2_0      0x070u
+#define TB710_DIAG_CTL_EXT2_1      0x074u
+#define TB710_DIAG_CTL_EXT3_0      0x0A0u
+#define TB710_DIAG_CTL_EXT3_1      0x0A4u
+#define TB710_DIAG_CTL_EXT4_0      0x0B8u
+#define TB710_DIAG_CTL_EXT4_1      0x0BCu
+#define TB710_DIAG_LM0_OFF         0x44000u
+#define TB710_DIAG_LM1_OFF         0x45000u
+#define TB710_DIAG_LM_OP_MODE      0x000u
+#define TB710_DIAG_LM_OUT_SIZE     0x004u
+
 #define TB710_FB_PA_DEFAULT   0xD5100000ULL
 #define TB710_FB_WIDTH        3200u
 #define TB710_FB_HEIGHT       2000u
@@ -184,6 +204,53 @@ static ULONG                    g_CurPipeUnpack[DPU_MAX_SCAN_PIPES];
 static BOOLEAN                  g_OrigUnpackValid = FALSE;
 static ULONG                    g_ActiveCtlOff = DPU_CTL0_OFFSET;
 static ULONG                    g_ActiveFlushMask = DPU_FLUSH_QUAD_VIG;
+
+typedef struct _TB710_PIPE_SAVED_CFG {
+    ULONG SrcSize;
+    ULONG SrcXY;
+    ULONG OutSize;
+    ULONG OutXY;
+    ULONG SrcFormat;
+    ULONG SrcOpMode;
+    ULONG Src1Addr;
+    ULONG Src2Addr;
+    ULONG Src3Addr;
+    ULONG YStride1;
+    ULONG Decimation;
+    ULONG Multirect;
+    ULONG PeC0LR;
+    ULONG PeC0TB;
+    ULONG PeC0Req;
+    ULONG PeC1C2LR;
+    ULONG PeC1C2TB;
+    ULONG PeC1C2Req;
+    ULONG PeC3LR;
+    ULONG PeC3TB;
+    ULONG PeC3Req;
+    ULONG QseedOpMode;
+} TB710_PIPE_SAVED_CFG;
+
+static TB710_PIPE_SAVED_CFG    g_PipeSavedCfg[DPU_MAX_SCAN_PIPES];
+static BOOLEAN                 g_PipeSavedCfgValid = FALSE;
+static volatile LONG           g_QseedScaledActive = 0;
+/* Diagnostic: remembers whether the most recent committed source is the
+ * 1600x1000 QSEED source, so the scanout path can log its decision points. */
+static volatile LONG           g_FlipScaled = 0;
+static volatile LONG           g_DispZcRejectCount = 0;
+static volatile LONG           g_DiagKick = 0;
+static volatile LONG           g_DiagEntry = 0;
+static volatile LONG           g_DiagBlank = 0;
+static volatile LONG           g_DiagLocked = 0;
+static volatile LONG           g_DiagZcall = 0;
+static volatile LONG           g_DiagZret = 0;
+static volatile LONG           g_DiagQenter = 0;
+static volatile LONG           g_DiagQok = 0;
+static volatile LONG           g_DiagFallback = 0;
+static volatile LONG           g_DiagSuperseded = 0;
+static volatile LONG           g_DiagZrej = 0;
+static volatile LONG           g_DiagQrej = 0;
+static volatile LONG           g_DiagZreason = 0;
+static volatile LONG           g_DiagQreason = 0;
 static BOOLEAN                  g_IntfTimingValid = FALSE;
 static ULONG                    g_IntfVtotal = 2260u;
 static volatile LONG            g_DisplayBlank = 0;
@@ -1078,6 +1145,15 @@ static VOID DispBrightThread(PVOID Ctx)
 
 static VOID DispKickScanout(VOID)
 {
+    static ULONG s_ScaledKickLog = 0u;
+    if (InterlockedCompareExchange(&g_FlipScaled, 0, 0) != 0) {
+        InterlockedIncrement(&g_DiagKick);
+        if (s_ScaledKickLog < 32u) {
+            s_ScaledKickLog++;
+            LogPrint("disp: DIAG KICK scaled pending irql=%u thread=%p\n",
+                     KeGetCurrentIrql(), KeGetCurrentThread());
+        }
+    }
     if (!g_DispStarted) {
         return;
     }
@@ -1367,15 +1443,48 @@ static VOID DispProbeMdpPipesAndIntf(VOID)
             if ((a == fbPa || a == rightFbPa) && g_ScanPipeCount < DPU_MAX_SCAN_PIPES) {
                 ULONG idx = g_ScanPipeCount++;
                 ULONG unp = MmioR32(g_MdpVa, kPipeOff[p] + DPU_SSPP_SRC_UNPACK_PATTERN);
+                TB710_PIPE_SAVED_CFG *save = &g_PipeSavedCfg[idx];
                 g_ScanPipeOff[idx] = kPipeOff[p];
                 g_ScanPipeRightSplit[idx] = (a == rightFbPa && rightFbPa != fbPa) ? TRUE : FALSE;
                 g_OrigPipeUnpack[idx] = unp;
                 g_CurPipeUnpack[idx] = unp;
+                save->SrcSize = sz;
+                save->SrcXY = xy;
+                save->OutSize = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_OUT_SIZE);
+                save->OutXY = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_OUT_XY);
+                save->SrcFormat = MmioR32(g_MdpVa, kPipeOff[p] + DPU_SSPP_SRC_FORMAT);
+                save->SrcOpMode = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_SRC_OP_MODE);
+                save->Src1Addr = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_SRC1_ADDR);
+                save->Src2Addr = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_SRC2_ADDR);
+                save->Src3Addr = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_SRC3_ADDR);
+                save->YStride1 = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_SRC_YSTRIDE1);
+                save->Decimation = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_DECIMATION);
+                save->Multirect = mr;
+                save->PeC0LR = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C0_LR);
+                save->PeC0TB = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C0_TB);
+                save->PeC0Req = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C0_REQ);
+                save->PeC1C2LR = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C1C2_LR);
+                save->PeC1C2TB = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C1C2_TB);
+                save->PeC1C2Req = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C1C2_REQ);
+                save->PeC3LR = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C3_LR);
+                save->PeC3TB = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C3_TB);
+                save->PeC3Req = MmioR32(g_MdpVa, kPipeOff[p] + TB710_SSPP_PE_C3_REQ);
+                save->QseedOpMode = MmioR32(g_MdpVa, kPipeOff[p] + TB710_QSEED_BASE + TB710_QSEED_OP_MODE);
+                {
+                    ULONG qver = MmioR32(g_MdpVa, kPipeOff[p] + TB710_QSEED_BASE + TB710_QSEED_HW_VERSION);
+                    LogPrint("disp: DIAG pipe[%u]@0x%x src0=0x%x src=0x%08x srcxy=0x%08x "
+                             "out=0x%08x outxy=0x%08x fmt=0x%08x op=0x%08x unpack=0x%08x mr=0x%08x "
+                             "qseed=0x%08x qop=0x%08x\n",
+                             p, kPipeOff[p], a, save->SrcSize, save->SrcXY,
+                             save->OutSize, save->OutXY, save->SrcFormat, save->SrcOpMode,
+                             unp, save->Multirect, qver, save->QseedOpMode);
+                }
                 flushMask |= kPipeFlush[p];
             }
         }
         if (g_ScanPipeCount > 0u && ctlOff != 0u) {
             g_OrigUnpackValid = TRUE;
+            g_PipeSavedCfgValid = TRUE;
             g_ActiveCtlOff = ctlOff;
             g_ActiveFlushMask = flushMask;
             g_ZeroCopyHwVerified = TRUE;
@@ -1383,6 +1492,29 @@ static VOID DispProbeMdpPipesAndIntf(VOID)
             g_MdssSmmuActive = FALSE;
             LogPrint("disp: DPU10 %u pipes discovered flush=0x%08x ctl=0x%x fetch=0x%x unpack0=0x%08x zeroCopy=deferred\n",
                      g_ScanPipeCount, flushMask, ctlOff, fetchAct, g_OrigPipeUnpack[0]);
+            {
+                ULONG l0 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_LAYER0);
+                ULONG l1 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_LAYER1);
+                ULONG e0 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT0);
+                ULONG e1 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT1);
+                ULONG e20 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT2_0);
+                ULONG e21 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT2_1);
+                ULONG e30 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT3_0);
+                ULONG e31 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT3_1);
+                ULONG e40 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT4_0);
+                ULONG e41 = MmioR32(g_MdpVa, ctlOff + TB710_DIAG_CTL_EXT4_1);
+                LogPrint("disp: DIAG CTL@0x%x layer=0x%08x/0x%08x ext=0x%08x/0x%08x "
+                         "ext2=0x%08x/0x%08x ext3=0x%08x/0x%08x ext4=0x%08x/0x%08x\n",
+                         ctlOff, l0, l1, e0, e1, e20, e21, e30, e31, e40, e41);
+            }
+            {
+                ULONG lm0op = MmioR32(g_MdpVa, TB710_DIAG_LM0_OFF + TB710_DIAG_LM_OP_MODE);
+                ULONG lm0out = MmioR32(g_MdpVa, TB710_DIAG_LM0_OFF + TB710_DIAG_LM_OUT_SIZE);
+                ULONG lm1op = MmioR32(g_MdpVa, TB710_DIAG_LM1_OFF + TB710_DIAG_LM_OP_MODE);
+                ULONG lm1out = MmioR32(g_MdpVa, TB710_DIAG_LM1_OFF + TB710_DIAG_LM_OUT_SIZE);
+                LogPrint("disp: DIAG LM0 op=0x%08x out=0x%08x LM1 op=0x%08x out=0x%08x\n",
+                         lm0op, lm0out, lm1op, lm1out);
+            }
         } else {
             LogPrint("disp: DPU10 probe fb=0x%x -> pipes=%u ctl=0x%x fetch=0x%x (using safe copy)\n",
                      fbPa, g_ScanPipeCount, ctlOff, fetchAct);
@@ -1669,6 +1801,35 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
              (ULONGLONG)g_PostInfo.PhysicAddress.QuadPart, g_FbVa, g_ShadowVa, (ULONGLONG)g_FbBytes,
              (g_ScanThread != NULL) ? 1u : 0u, g_SyHwReady ? 1u : 0u);
     return STATUS_SUCCESS;
+}
+
+VOID DispDiagTdrState(CHAR *Buf, SIZE_T BufSize)
+{
+    if (Buf == NULL || BufSize == 0u) {
+        return;
+    }
+    (void)RtlStringCbPrintfA(Buf, BufSize,
+        "D qk=%ld en=%ld bl=%ld lk=%ld zc=%ld zr=%ld qe=%ld qo=%ld fb=%ld sp=%ld "
+        "zj=%ld zR=%ld qj=%ld qR=%ld qs=%ld zcv=%u lut=%u blk=%ld gen=%ld/%ld",
+        InterlockedCompareExchange(&g_DiagKick, 0, 0),
+        InterlockedCompareExchange(&g_DiagEntry, 0, 0),
+        InterlockedCompareExchange(&g_DiagBlank, 0, 0),
+        InterlockedCompareExchange(&g_DiagLocked, 0, 0),
+        InterlockedCompareExchange(&g_DiagZcall, 0, 0),
+        InterlockedCompareExchange(&g_DiagZret, 0, 0),
+        InterlockedCompareExchange(&g_DiagQenter, 0, 0),
+        InterlockedCompareExchange(&g_DiagQok, 0, 0),
+        InterlockedCompareExchange(&g_DiagFallback, 0, 0),
+        InterlockedCompareExchange(&g_DiagSuperseded, 0, 0),
+        InterlockedCompareExchange(&g_DiagZrej, 0, 0),
+        InterlockedCompareExchange(&g_DiagZreason, 0, 0),
+        InterlockedCompareExchange(&g_DiagQrej, 0, 0),
+        InterlockedCompareExchange(&g_DiagQreason, 0, 0),
+        InterlockedCompareExchange(&g_QseedScaledActive, 0, 0),
+        (ULONG)g_ZeroCopyHwVerified, (ULONG)g_LutActive,
+        InterlockedCompareExchange(&g_DisplayBlank, 0, 0),
+        InterlockedCompareExchange(&g_FlipGen, 0, 0),
+        InterlockedCompareExchange(&g_FlipGenDone, 0, 0));
 }
 
 VOID DispStop(VOID)
@@ -2062,18 +2223,411 @@ static BOOLEAN DispComputeDirectScanoutPa(ULONGLONG MdlBasePa, ULONGLONG BoSize,
     return TRUE;
 }
 
+/*
+ * QSEED4 1600x1000 -> 3200x2000 hardware upscale.
+ *
+ * The four boot-established VIG pipes each produce one 800x2000 quarter of
+ * the native panel.  They already have the correct LM/CTL routing and output
+ * rectangles; this path only reprograms their SSPP source rectangles and
+ * QSEED4 scalers, leaving the panel timing and mixers untouched.
+ *
+ * Caller holds g_DirectFlipBusy.  All validation is done before any register
+ * is written, so a rejected configuration leaves the native scanout intact.
+ */
+static VOID DispQseedWriteLut(ULONG Qbase)
+{
+    for (ULONG i = 0u; i < TB710_QSEED_LUT_COUNT; i++) {
+        MmioW32(g_MdpVa, Qbase + TB710_QSEED_Y_SEP_LUT + 4u * i,
+                kTb710Qseed4RgbUpscaleLut[i]);
+    }
+    MmioW32(g_MdpVa, Qbase + TB710_QSEED_COEF_LUT_CTRL, 1u);
+}
+
+static VOID DispDiagZcReject(ULONG Code)
+{
+    InterlockedIncrement(&g_DiagZrej);
+    InterlockedExchange(&g_DiagZreason, (LONG)Code);
+}
+
+static VOID DispDiagQseedReject(ULONG Code)
+{
+    InterlockedIncrement(&g_DiagQrej);
+    InterlockedExchange(&g_DiagQreason, (LONG)Code);
+}
+
+static BOOLEAN DispQseedProgramScaledPipesLocked(
+    A740_ALLOCATION *Al, ULONG SrcPitch, ULONG SrcW, ULONG SrcH, ULONG BasePa)
+{
+    static ULONG s_ProgLogCount = 0u;
+    static ULONG s_RejectLogCount = 0u;
+    static ULONG s_QseedEnterLog = 0u;
+    static ULONG s_QseedRejectLog = 0u;
+    TB710_QSEED_AXIS xa[TB710_QSEED_PIPE_COUNT];
+    TB710_QSEED_AXIS ya[TB710_QSEED_PIPE_COUNT];
+    ULONG srcX[TB710_QSEED_PIPE_COUNT], srcY[TB710_QSEED_PIPE_COUNT];
+    ULONG srcW[TB710_QSEED_PIPE_COUNT], srcH[TB710_QSEED_PIPE_COUNT];
+    ULONG outX[TB710_QSEED_PIPE_COUNT], outY[TB710_QSEED_PIPE_COUNT];
+    ULONG outW[TB710_QSEED_PIPE_COUNT], outH[TB710_QSEED_PIPE_COUNT];
+    ULONG panelW, panelH;
+    ULONG stepX, stepY;
+    BOOLEAN strongUp;
+
+#if !TB710_QSEED_ENABLE
+    UNREFERENCED_PARAMETER(Al);
+    UNREFERENCED_PARAMETER(SrcPitch);
+    UNREFERENCED_PARAMETER(SrcW);
+    UNREFERENCED_PARAMETER(SrcH);
+    UNREFERENCED_PARAMETER(BasePa);
+    return FALSE;
+#endif
+
+    InterlockedIncrement(&g_DiagQenter);
+    if (s_QseedEnterLog < 32u) {
+        s_QseedEnterLog++;
+        LogPrint("disp: DIAG QSEED enter al=%p src=%ux%u pitch=%u base=0x%x saved=%u pipes=%u panel=%ux%u\n",
+                 Al, SrcW, SrcH, SrcPitch, BasePa, (ULONG)g_PipeSavedCfgValid,
+                 g_ScanPipeCount, g_PostInfo.Width, g_PostInfo.Height);
+    }
+    if (!g_PipeSavedCfgValid || g_ScanPipeCount != TB710_QSEED_PIPE_COUNT ||
+        Al == NULL || SrcPitch < SrcW * 4u ||
+        SrcW != TB710_QSEED_SRC_W || SrcH != TB710_QSEED_SRC_H) {
+        DispDiagQseedReject(1u);
+        if (s_QseedRejectLog < 32u) {
+            s_QseedRejectLog++;
+            LogPrint("disp: DIAG QSEED reject initial saved=%u pipes=%u al=%p pitch=%u src=%ux%u\n",
+                     (ULONG)g_PipeSavedCfgValid, g_ScanPipeCount, Al, SrcPitch, SrcW, SrcH);
+        }
+        return FALSE;
+    }
+    panelW = g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH;
+    panelH = g_PostInfo.Height ? g_PostInfo.Height : TB710_FB_HEIGHT;
+    if (panelW != TB710_QSEED_PANEL_W || panelH != TB710_QSEED_PANEL_H) {
+        DispDiagQseedReject(2u);
+        if (s_QseedRejectLog < 32u) {
+            s_QseedRejectLog++;
+            LogPrint("disp: DIAG QSEED reject panel=%ux%u\n", panelW, panelH);
+        }
+        return FALSE;
+    }
+    if (a740_rot_needs_sw_transform(
+            (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
+            SrcW, SrcH, panelW, panelH) != 0u) {
+        DispDiagQseedReject(3u);
+        if (s_QseedRejectLog < 32u) {
+            s_QseedRejectLog++;
+            LogPrint("disp: DIAG QSEED reject rotation rot=%ld\n",
+                     InterlockedCompareExchange(&g_ActiveRotation, 0, 0));
+        }
+        return FALSE;
+    }
+
+    stepX = (ULONG)(((uint64_t)SrcW << 21) / (uint64_t)panelW);
+    stepY = (ULONG)(((uint64_t)SrcH << 21) / (uint64_t)panelH);
+    if (stepX == 0u || stepY == 0u ||
+        stepX > (ULONG)TB710_QSEED_ONE || stepY > (ULONG)TB710_QSEED_ONE) {
+        DispDiagQseedReject(4u);
+        if (s_QseedRejectLog < 32u) {
+            s_QseedRejectLog++;
+            LogPrint("disp: DIAG QSEED reject step=%u/%u\n", stepX, stepY);
+        }
+        return FALSE;
+    }
+
+    for (ULONG i = 0u; i < TB710_QSEED_PIPE_COUNT; i++) {
+        ULONG oW, oH;
+        ULONG tX, tY, tW, tH;
+        uint64_t num;
+
+        oW = g_PipeSavedCfg[i].OutSize & 0xFFFFu;
+        oH = g_PipeSavedCfg[i].OutSize >> 16;
+        /*
+         * OutXY is local to the LM that owns the pipe: on TB710FU VIG2/VIG3
+         * have OutXY 0/800 even though their native source tiles start at
+         * 1600/2400.  The 1:1 native source tile origin is the global panel
+         * origin needed for QSEED phase/fetch coordination across both LMs.
+         */
+        tX = g_PipeSavedCfg[i].SrcXY & 0xFFFFu;
+        tY = g_PipeSavedCfg[i].SrcXY >> 16;
+        tW = g_PipeSavedCfg[i].SrcSize & 0xFFFFu;
+        tH = g_PipeSavedCfg[i].SrcSize >> 16;
+        if (oW < 2u || oH < 2u || tW < 2u || tH < 2u ||
+            tX + tW > panelW || tY + tH > panelH ||
+            tX + oW > panelW || tY + oH > panelH) {
+            DispDiagQseedReject(5u);
+            if (s_QseedRejectLog < 32u) {
+                s_QseedRejectLog++;
+                LogPrint("disp: DIAG QSEED reject tile[%u] out=%ux%u tile=(%u,%u %ux%u) panel=%ux%u\n",
+                         i, oW, oH, tX, tY, tW, tH, panelW, panelH);
+            }
+            return FALSE;
+        }
+        /* The 1600x1000 source must map exactly onto the native source tiles. */
+        num = (uint64_t)tX * (uint64_t)SrcW;
+        if ((num % panelW) != 0u) {
+            DispDiagQseedReject(6u);
+            if (s_QseedRejectLog < 32u) {
+                s_QseedRejectLog++;
+                LogPrint("disp: DIAG QSEED reject tile-x[%u] tX=%u srcW=%u panelW=%u\n", i, tX, SrcW, panelW);
+            }
+            return FALSE;
+        }
+        srcX[i] = (ULONG)(num / panelW);
+        num = (uint64_t)tW * (uint64_t)SrcW;
+        if ((num % panelW) != 0u) {
+            DispDiagQseedReject(7u);
+            if (s_QseedRejectLog < 32u) {
+                s_QseedRejectLog++;
+                LogPrint("disp: DIAG QSEED reject tile-w[%u] tW=%u srcW=%u panelW=%u\n", i, tW, SrcW, panelW);
+            }
+            return FALSE;
+        }
+        srcW[i] = (ULONG)(num / panelW);
+        num = (uint64_t)tY * (uint64_t)SrcH;
+        if ((num % panelH) != 0u) {
+            DispDiagQseedReject(8u);
+            if (s_QseedRejectLog < 32u) {
+                s_QseedRejectLog++;
+                LogPrint("disp: DIAG QSEED reject tile-y[%u] tY=%u srcH=%u panelH=%u\n", i, tY, SrcH, panelH);
+            }
+            return FALSE;
+        }
+        srcY[i] = (ULONG)(num / panelH);
+        num = (uint64_t)tH * (uint64_t)SrcH;
+        if ((num % panelH) != 0u) {
+            DispDiagQseedReject(9u);
+            if (s_QseedRejectLog < 32u) {
+                s_QseedRejectLog++;
+                LogPrint("disp: DIAG QSEED reject tile-h[%u] tH=%u srcH=%u panelH=%u\n", i, tH, SrcH, panelH);
+            }
+            return FALSE;
+        }
+        srcH[i] = (ULONG)(num / panelH);
+        outX[i] = tX;
+        outY[i] = tY;
+        outW[i] = oW;
+        outH[i] = oH;
+
+        if (srcW[i] < 2u || srcH[i] < 2u || srcX[i] + srcW[i] > SrcW ||
+            srcY[i] + srcH[i] > SrcH) {
+            DispDiagQseedReject(10u);
+            if (s_QseedRejectLog < 32u) {
+                s_QseedRejectLog++;
+                LogPrint("disp: DIAG QSEED reject src-range[%u] src=(%u,%u %ux%u) total=%ux%u\n",
+                         i, srcX[i], srcY[i], srcW[i], srcH[i], SrcW, SrcH);
+            }
+            return FALSE;
+        }
+        if (!Tb710QseedAxis(&xa[i], 1, stepX, srcX[i], outX[i],
+                            srcW[i], outW[i], SrcW) ||
+            !Tb710QseedAxis(&ya[i], 0, stepY, srcY[i], outY[i],
+                            srcH[i], outH[i], SrcH)) {
+            DispDiagQseedReject(11u);
+            if (s_RejectLogCount < 8u) {
+                s_RejectLogCount++;
+                LogPrint("disp: DIAG QSEED axis reject pipe[%u] src=(%u,%u %ux%u) out=(%u,%u %ux%u) step=%u/%u\n",
+                         i, srcX[i], srcY[i], srcW[i], srcH[i],
+                         outX[i], outY[i], outW[i], outH[i], stepX, stepY);
+            }
+            return FALSE;
+        }
+    }
+
+    strongUp = ((stepX < stepY ? stepX : stepY) <= 1165084u) ? TRUE : FALSE;
+
+    for (ULONG i = 0u; i < TB710_QSEED_PIPE_COUNT; i++) {
+        ULONG off = g_ScanPipeOff[i];
+        ULONG qbase = off + TB710_QSEED_BASE;
+        ULONG wantUnp = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigPipeUnpack[i]);
+        ULONG req = (ya[i].request << 16) | (xa[i].request & 0xFFFFu);
+        ULONG lr = (xa[i].fetch_after << 24) | (xa[i].fetch_before << 8);
+        ULONG preload8 = (ya[i].preload << 8) | xa[i].preload;
+        ULONG qseedPreload = preload8 | (preload8 << 16);
+        ULONG qseedOpMode = (1u << 14) | (1u << 31) | (1u << 8) | (1u << 4) | 1u;
+
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_SIZE,
+                ((srcH[i] & 0xFFFFu) << 16) | (srcW[i] & 0xFFFFu));
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_XY,
+                ((srcY[i] & 0xFFFFu) << 16) | (srcX[i] & 0xFFFFu));
+        MmioW32(g_MdpVa, off + DPU_SSPP_SRC0_ADDR, BasePa);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC1_ADDR, 0u);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC2_ADDR, 0u);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC3_ADDR, 0u);
+        MmioW32(g_MdpVa, off + DPU_SSPP_SRC_YSTRIDE0, SrcPitch);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_YSTRIDE1, 0u);
+        MmioW32(g_MdpVa, off + DPU_SSPP_SRC_FORMAT, TB710_SSPP_FMT_RGBX8888);
+        MmioW32(g_MdpVa, off + DPU_SSPP_SRC_UNPACK_PATTERN, wantUnp);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_OP_MODE, (1u << 31));
+        MmioW32(g_MdpVa, off + TB710_SSPP_DECIMATION, 0u);
+        MmioW32(g_MdpVa, off + TB710_SSPP_MULTIRECT, 0u);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C0_LR, lr);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C0_TB, 0u);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C0_REQ, req);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C1C2_LR, lr);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C1C2_TB, 0u);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C1C2_REQ, req);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C3_LR, lr);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C3_TB, 0u);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C3_REQ, req);
+
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DIR_WEIGHT, 0xD9u);
+        DispQseedWriteLut(qbase);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DE_SHARPEN,
+                strongUp ? 0x00100010u : 0x000C000Cu);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DE_SHARPEN_CTL, 0x00F48600u);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DE_SHAPE_CTL, 0x03FF0000u);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DE_THRESHOLD,
+                strongUp ? 0x02000020u : 0x02000028u);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DE_ADJUST_A, 0x3F800066u);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DE_ADJUST_B, 0x02004000u);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DE_ADJUST_C, 0x3FE00000u);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_INIT_YH, xa[i].init_phase);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_INIT_YV, ya[i].init_phase);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_INIT_UH, xa[i].init_phase);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_INIT_UV, ya[i].init_phase);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_STEP_YH, stepX);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_STEP_YV, stepY);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_STEP_UH, stepX);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PHASE_STEP_UV, stepY);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_PRELOAD, qseedPreload);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_SRC_Y_RGB, req);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_SRC_UV, req);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_DST_SIZE,
+                ((outH[i] & 0xFFFFu) << 16) | (outW[i] & 0xFFFFu));
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_OP_MODE, qseedOpMode);
+
+        if (s_ProgLogCount < 8u) {
+            LogPrint("disp: DIAG QSEED pipe[%u] src=(%u,%u %ux%u) out=(%u,%u %ux%u) "
+                     "init=0x%x/0x%x preload=%u/%u req=%u/%u fetch=%u/%u op=0x%x\n",
+                     i, srcX[i], srcY[i], srcW[i], srcH[i],
+                     outX[i], outY[i], outW[i], outH[i],
+                     xa[i].init_phase, ya[i].init_phase,
+                     xa[i].preload, ya[i].preload,
+                     xa[i].request, ya[i].request,
+                     xa[i].fetch_before, xa[i].fetch_after,
+                     qseedOpMode);
+        }
+
+        g_CurPipeUnpack[i] = wantUnp;
+    }
+
+    InterlockedIncrement(&g_DiagQok);
+    g_QseedScaledActive = 1;
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, g_ActiveFlushMask);
+    if (++s_ProgLogCount <= 8u || (s_ProgLogCount % 120u) == 0u) {
+        ULONG hwv = MmioR32(g_MdpVa, g_ScanPipeOff[0] + TB710_QSEED_BASE + TB710_QSEED_HW_VERSION);
+        LogPrint("disp: QSEED4 1600x1000 mode programmed (%u pipes step=%u/%u hwver=0x%x)\n",
+                 g_ScanPipeCount, stepX, stepY, hwv);
+    }
+    return TRUE;
+}
+
+static VOID DispQseedRestoreNativePipesLocked(VOID)
+{
+    if (!g_PipeSavedCfgValid || g_ScanPipeCount == 0u) {
+        g_QseedScaledActive = 0;
+        return;
+    }
+    for (ULONG i = 0u; i < g_ScanPipeCount; i++) {
+        ULONG off = g_ScanPipeOff[i];
+        TB710_PIPE_SAVED_CFG *s = &g_PipeSavedCfg[i];
+        ULONG qbase = off + TB710_QSEED_BASE;
+
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_SIZE, s->SrcSize);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_XY, s->SrcXY);
+        MmioW32(g_MdpVa, off + DPU_SSPP_SRC_FORMAT, s->SrcFormat);
+        MmioW32(g_MdpVa, off + DPU_SSPP_SRC_UNPACK_PATTERN, g_OrigPipeUnpack[i]);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_OP_MODE, s->SrcOpMode);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC1_ADDR, s->Src1Addr);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC2_ADDR, s->Src2Addr);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC3_ADDR, s->Src3Addr);
+        MmioW32(g_MdpVa, off + TB710_SSPP_SRC_YSTRIDE1, s->YStride1);
+        MmioW32(g_MdpVa, off + TB710_SSPP_DECIMATION, s->Decimation);
+        MmioW32(g_MdpVa, off + TB710_SSPP_MULTIRECT, s->Multirect);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C0_LR, s->PeC0LR);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C0_TB, s->PeC0TB);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C0_REQ, s->PeC0Req);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C1C2_LR, s->PeC1C2LR);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C1C2_TB, s->PeC1C2TB);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C1C2_REQ, s->PeC1C2Req);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C3_LR, s->PeC3LR);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C3_TB, s->PeC3TB);
+        MmioW32(g_MdpVa, off + TB710_SSPP_PE_C3_REQ, s->PeC3Req);
+        MmioW32(g_MdpVa, qbase + TB710_QSEED_OP_MODE, s->QseedOpMode);
+        g_CurPipeUnpack[i] = g_OrigPipeUnpack[i];
+    }
+    g_QseedScaledActive = 0;
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, g_ActiveFlushMask);
+    LogPrint("disp: QSEED4 scaled mode off -> native 3200x2000 pipe config restored\n");
+}
+
+/* Fast address-only update for a frame that remains in the scaled mode. */
+static BOOLEAN DispQseedUpdateScaledPipesLocked(
+    A740_ALLOCATION *Al, ULONG SrcPitch, ULONG BasePa, BOOLEAN *OutChanged)
+{
+    BOOLEAN changed = FALSE;
+
+    if (OutChanged != NULL) {
+        *OutChanged = FALSE;
+    }
+    if (InterlockedCompareExchange(&g_QseedScaledActive, 0, 0) == 0 ||
+        g_ScanPipeCount != TB710_QSEED_PIPE_COUNT || Al == NULL) {
+        return FALSE;
+    }
+    for (ULONG i = 0u; i < TB710_QSEED_PIPE_COUNT; i++) {
+        ULONG off = g_ScanPipeOff[i];
+        ULONG wantUnp = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigPipeUnpack[i]);
+
+        if (MmioR32(g_MdpVa, off + DPU_SSPP_SRC0_ADDR) != BasePa) {
+            MmioW32(g_MdpVa, off + DPU_SSPP_SRC0_ADDR, BasePa);
+            changed = TRUE;
+        }
+        if (MmioR32(g_MdpVa, off + DPU_SSPP_SRC_YSTRIDE0) != SrcPitch) {
+            MmioW32(g_MdpVa, off + DPU_SSPP_SRC_YSTRIDE0, SrcPitch);
+            changed = TRUE;
+        }
+        if (wantUnp != g_CurPipeUnpack[i]) {
+            MmioW32(g_MdpVa, off + DPU_SSPP_SRC_UNPACK_PATTERN, wantUnp);
+            g_CurPipeUnpack[i] = wantUnp;
+            changed = TRUE;
+        }
+    }
+    if (changed) {
+        MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, g_ActiveFlushMask);
+    }
+    if (OutChanged != NULL) {
+        *OutChanged = changed;
+    }
+    return TRUE;
+}
+
 static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG CopyW, ULONG CopyH,
                                             BOOLEAN *OutAddrChanged, ULONG *OutFrameBeforeFlush,
                                             ULONG *OutCtlFlushBefore)
 {
+    static volatile LONG s_ScaledZcEntry = 0;
     PMDL mdl;
     PPFN_NUMBER pfns;
     SIZE_T pageCount, i;
     ULONGLONG basePa, rightPa, endOff;
     BOOLEAN knownContig = FALSE;
     ULONG flipNum;
+    BOOLEAN diagScaled = (CopyW == TB710_QSEED_SRC_W && CopyH == TB710_QSEED_SRC_H) ? TRUE : FALSE;
 
+    if (diagScaled && InterlockedIncrement(&s_ScaledZcEntry) <= 32) {
+        LogPrint("disp: DIAG ZC enter al=%p w=%u h=%u pitch=%u zero=%u lut=%u rot=%ld bo=%p bmdl=%p bcontig=%u apmdl=%p\n",
+                 Al, CopyW, CopyH, SrcPitch, (ULONG)g_ZeroCopyHwVerified, (ULONG)g_LutActive,
+                 InterlockedCompareExchange(&g_ActiveRotation, 0, 0), Al ? Al->Bo : NULL,
+                 (Al && Al->Bo) ? Al->Bo->Mdl : NULL,
+                 (Al && Al->Bo) ? (ULONG)Al->Bo->Contiguous : 0u,
+                 Al ? Al->ApMdl : NULL);
+    }
     if (!g_ZeroCopyHwVerified || g_ScanPipeCount == 0u || g_MdpVa == NULL || g_DispCcVa == NULL || g_LutActive || Al == NULL) {
+        DispDiagZcReject(1u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject initial zero=%u pipes=%u mdp=%p cc=%p lut=%u al=%p\n",
+                     (ULONG)g_ZeroCopyHwVerified, g_ScanPipeCount, g_MdpVa, g_DispCcVa,
+                     (ULONG)g_LutActive, Al);
+        }
         return FALSE;
     }
     if (a740_rot_needs_sw_transform(
@@ -2082,25 +2636,47 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
             Al->Desc.height ? Al->Desc.height : CopyH,
             g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH,
             g_PostInfo.Height ? g_PostInfo.Height : TB710_FB_HEIGHT) != 0u) {
+        DispDiagZcReject(2u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject rotation rot=%ld al=%p\n",
+                     InterlockedCompareExchange(&g_ActiveRotation, 0, 0), Al);
+        }
         return FALSE;
     }
     if (Al->Bo != NULL) {
         if (Al->Bo->Mdl == NULL) {
+            DispDiagZcReject(3u);
+            if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+                LogPrint("disp: DIAG ZC reject bo-mdl al=%p bo=%p\n", Al, Al->Bo);
+            }
             return FALSE;
         }
         mdl = Al->Bo->Mdl;
         knownContig = Al->Bo->Contiguous;
     } else {
         if (Al->Desc.bo_offset != 0u) {
+            DispDiagZcReject(4u);
+            if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+                LogPrint("disp: DIAG ZC reject ap-offset al=%p off=%u\n", Al, Al->Desc.bo_offset);
+            }
             return FALSE;
         }
         mdl = Al->ApMdl;
     }
     if (mdl == NULL || CopyW < 2u || CopyH == 0u) {
+        DispDiagZcReject(5u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject mdl-size al=%p mdl=%p w=%u h=%u\n",
+                     Al, mdl, CopyW, CopyH);
+        }
         return FALSE;
     }
     pfns = MmGetMdlPfnArray(mdl);
     if (pfns == NULL) {
+        DispDiagZcReject(6u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject pfns al=%p mdl=%p\n", Al, mdl);
+        }
         return FALSE;
     }
     if (!DispComputeDirectScanoutPa(((ULONGLONG)pfns[0]) << PAGE_SHIFT,
@@ -2108,38 +2684,128 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
                                     (BOOLEAN)(Al->Bo != NULL),
                                     Al->Desc.bo_offset, SrcPitch, CopyH,
                                     &basePa, &endOff)) {
+        DispDiagZcReject(7u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject compute-pa al=%p bo_size=%llu off=%u pitch=%u h=%u pa=0x%llx end=0x%llx\n",
+                     Al, (unsigned long long)(Al->Bo ? Al->Bo->Size : 0ULL),
+                     Al->Desc.bo_offset, SrcPitch, CopyH,
+                     (unsigned long long)(((ULONGLONG)pfns[0]) << PAGE_SHIFT),
+                     (unsigned long long)((ULONGLONG)Al->Desc.bo_offset + (ULONGLONG)SrcPitch * CopyH));
+        }
         return FALSE;
     }
     if (endOff > (ULONGLONG)MmGetMdlByteCount(mdl)) {
+        DispDiagZcReject(8u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject end-off al=%p end=%llu mdlbytes=%llu\n",
+                     Al, (unsigned long long)endOff,
+                     (unsigned long long)MmGetMdlByteCount(mdl));
+        }
         return FALSE;
     }
     pageCount = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(mdl), (SIZE_T)endOff);
     if (pageCount == 0u) {
+        DispDiagZcReject(9u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject page-count al=%p\n", Al);
+        }
         return FALSE;
     }
     if (!knownContig) {
         for (i = 1u; i < pageCount; i++) {
             if (pfns[i] != pfns[i - 1u] + 1u) {
+                DispDiagZcReject(10u);
+                if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+                    LogPrint("disp: DIAG ZC reject non-contiguous al=%p page=%llu of %llu pfn=%llu prev=%llu\n",
+                             Al, (unsigned long long)i, (unsigned long long)pageCount,
+                             (unsigned long long)pfns[i], (unsigned long long)pfns[i - 1u]);
+                }
                 return FALSE; /* non-contiguous pages: fall back safely to dirty-row copy */
             }
         }
     }
     if (!IsG116GateOpen(g_DispCcVa, FALSE)) {
+        DispDiagZcReject(11u);
+        if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+            LogPrint("disp: DIAG ZC reject gate al=%p\n", Al);
+        }
         return FALSE;
     }
     if (!g_MdssSmmuActive) {
         if (g_MdssSmmuAttempted) {
+            DispDiagZcReject(12u);
+            if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+                LogPrint("disp: DIAG ZC reject smmu-attempted al=%p\n", Al);
+            }
             return FALSE;
         }
         g_MdssSmmuAttempted = TRUE;
         if (!DispSetupMdssSmmuBypass()) {
             g_ZeroCopyHwVerified = FALSE;
+            DispDiagZcReject(13u);
+            if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+                LogPrint("disp: DIAG ZC reject smmu-setup al=%p\n", Al);
+            }
             return FALSE;
         }
     }
     rightPa = basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(CopyW, 4u);
     while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         KeStallExecutionProcessor(1u);
+    }
+    {
+        ULONG panelW = g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH;
+        ULONG panelH = g_PostInfo.Height ? g_PostInfo.Height : TB710_FB_HEIGHT;
+        BOOLEAN isScaled = (CopyW == TB710_QSEED_SRC_W && CopyH == TB710_QSEED_SRC_H) ? TRUE : FALSE;
+        BOOLEAN isNative = (CopyW == panelW && CopyH == panelH) ? TRUE : FALSE;
+        BOOLEAN qseedActive = (InterlockedCompareExchange(&g_QseedScaledActive, 0, 0) != 0) ? TRUE : FALSE;
+
+        if (isScaled) {
+            BOOLEAN ok, changed = FALSE;
+            ULONG frameBefore = (g_IntfTimingValid && g_MdpVa != NULL)
+                              ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
+                              : 0u;
+            ULONG ctlFlushBefore = (g_IntfTimingValid && g_MdpVa != NULL)
+                                 ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
+                                 : 0u;
+
+            if (qseedActive) {
+                ok = DispQseedUpdateScaledPipesLocked(Al, SrcPitch, (ULONG)basePa, &changed);
+            } else {
+                ok = DispQseedProgramScaledPipesLocked(Al, SrcPitch, CopyW, CopyH, (ULONG)basePa);
+                changed = TRUE;
+            }
+            if (!ok) {
+                DispDiagZcReject(14u);
+                LogPrint("disp: DIAG ZC reject qseed-fail al=%p w=%u h=%u pitch=%u qactive=%u\n",
+                         Al, CopyW, CopyH, SrcPitch, (ULONG)qseedActive);
+                InterlockedExchange(&g_DirectFlipBusy, 0);
+                return FALSE;
+            }
+            g_DirectFlipCount++;
+            flipNum = g_DirectFlipCount;
+            InterlockedIncrement(&g_SlowDirectFlips);
+            g_LastDirectPa = basePa;
+            InterlockedExchange(&g_DirectFlipBusy, 0);
+            if (OutAddrChanged != NULL) *OutAddrChanged = changed;
+            if (OutFrameBeforeFlush != NULL) *OutFrameBeforeFlush = frameBefore;
+            if (OutCtlFlushBefore != NULL) *OutCtlFlushBefore = ctlFlushBefore;
+            return TRUE;
+        }
+        if (!isNative) {
+            DispDiagZcReject(15u);
+            if (diagScaled && InterlockedIncrement(&g_DispZcRejectCount) <= 32) {
+                LogPrint("disp: DIAG ZC reject not-native al=%p copy=%ux%u panel=%ux%u\n",
+                         Al, CopyW, CopyH, panelW, panelH);
+            }
+            InterlockedExchange(&g_DirectFlipBusy, 0);
+            return FALSE;
+        }
+        if (qseedActive) {
+            DispQseedRestoreNativePipesLocked();
+            /* Force the upcoming native address flush to be recorded as changed. */
+            g_LastDirectPa = 0ULL;
+        }
     }
     BOOLEAN fmtChanged = FALSE;
     for (ULONG p = 0u; p < g_ScanPipeCount; p++) {
@@ -2268,6 +2934,12 @@ static BOOLEAN DispSnapshotCurrentToSplashLocked(VOID)
         g_PostInfo.Width == 0u || g_PostInfo.Height == 0u || g_LutActive) {
         return FALSE;
     }
+    if (al->Desc.width == TB710_QSEED_SRC_W &&
+        al->Desc.height == TB710_QSEED_SRC_H) {
+        /* The splash framebuffer is only 1:1; a 1600x1000 QSEED4 frame
+         * cannot be snapshotted without a 2x software scale. */
+        return FALSE;
+    }
     fbW = g_PostInfo.Width;
     fbH = g_PostInfo.Height;
     activeRot = (ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0);
@@ -2335,6 +3007,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     ULONGLONG basePa, rightPa;
     ULONG flipNum;
     BOOLEAN addrChanged;
+    BOOLEAN qseedScaled = FALSE;
     ULONG frameBefore;
     KIRQL irql = KeGetCurrentIrql();
 
@@ -2427,6 +3100,28 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
         InterlockedIncrement(&g_FastMissState);
         return FALSE;
     }
+    {
+        ULONG panelW = g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH;
+        ULONG panelH = g_PostInfo.Height ? g_PostInfo.Height : TB710_FB_HEIGHT;
+        BOOLEAN isScaled = (copyW == TB710_QSEED_SRC_W && copyH == TB710_QSEED_SRC_H) ? TRUE : FALSE;
+        BOOLEAN isNative = (copyW == panelW && copyH == panelH) ? TRUE : FALSE;
+
+        qseedScaled = (InterlockedCompareExchange(&g_QseedScaledActive, 0, 0) != 0) ? TRUE : FALSE;
+        if (isScaled) {
+            if (!qseedScaled) {
+                InterlockedIncrement(&g_FastMissState);
+                return FALSE;
+            }
+        } else if (isNative) {
+            if (qseedScaled) {
+                InterlockedIncrement(&g_FastMissState);
+                return FALSE;
+            }
+        } else {
+            InterlockedIncrement(&g_FastMissState);
+            return FALSE;
+        }
+    }
     pfns = MmGetMdlPfnArray(Al->Bo->Mdl);
     if (pfns == NULL) {
         InterlockedIncrement(&g_FastMissState);
@@ -2488,7 +3183,8 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
         }
         for (ULONG p = 0u; p < g_ScanPipeCount; p++) {
             ULONG off = g_ScanPipeOff[p];
-            ULONG pipePa = (ULONG)(g_ScanPipeRightSplit[p] ? rightPa : basePa);
+            ULONG pipePa = (ULONG)(qseedScaled ? basePa
+                                               : (g_ScanPipeRightSplit[p] ? rightPa : basePa));
             if (fmtChanged) {
                 ULONG wantUnp = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigPipeUnpack[p]);
                 MmioW32(g_MdpVa, off + DPU_SSPP_SRC_UNPACK_PATTERN, wantUnp);
@@ -2525,16 +3221,37 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
 
 VOID DispScanoutWork(VOID)
 {
+    static ULONG s_ScaledEntryLog = 0u;
+    static ULONG s_ScaledLockLog = 0u;
+    static ULONG s_ScaledSupersededLog = 0u;
+    static ULONG s_ScaledCallLog = 0u;
+    static ULONG s_ScaledFallbackLog = 0u;
     A740_ALLOCATION *al;
     PHYSICAL_ADDRESS addr;
     ULONGLONG pendingId;
     PUCHAR src;
     PMDL tmpMdl = NULL;
     ULONG srcPitch, copyW, copyH;
+    BOOLEAN pendingScaled = (InterlockedCompareExchange(&g_FlipScaled, 0, 0) != 0) ? TRUE : FALSE;
 
+    if (pendingScaled) {
+        InterlockedIncrement(&g_DiagEntry);
+        if (s_ScaledEntryLog < 32u) {
+            s_ScaledEntryLog++;
+            LogPrint("disp: DIAG SCANOUT entry scaled=1 blank=%ld started=%u fb=%p sleep=%ld qseed=%ld gen=%ld/%ld irql=%u\n",
+                     InterlockedCompareExchange(&g_DisplayBlank, 0, 0), (ULONG)g_DispStarted,
+                     g_FbVa, InterlockedCompareExchange(&g_DispHwAsleep, 0, 0),
+                     InterlockedCompareExchange(&g_QseedScaledActive, 0, 0),
+                     InterlockedCompareExchange(&g_FlipGen, 0, 0),
+                     InterlockedCompareExchange(&g_FlipGenDone, 0, 0), KeGetCurrentIrql());
+        }
+    }
     if (!g_DispStarted || g_FbVa == NULL ||
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_DispHwAsleep, 0, 0) != 0) {
+        if (pendingScaled && InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
+            InterlockedIncrement(&g_DiagBlank);
+        }
         return;
     }
 
@@ -2561,6 +3278,20 @@ VOID DispScanoutWork(VOID)
         }
     }
     if (al != NULL && g_FbVa != NULL) {
+        if (al->Desc.width == TB710_QSEED_SRC_W && al->Desc.height == TB710_QSEED_SRC_H) {
+            InterlockedIncrement(&g_DiagLocked);
+            if (s_ScaledLockLog < 32u) {
+                s_ScaledLockLog++;
+                LogPrint("disp: DIAG SCANOUT locked al=%p desc=%ux%u pitch=%u size=%llu bo=%p bmdl=%p bcontig=%u apmdl=%p addr=0x%llx blank=%ld qseed=%ld\n",
+                         al, al->Desc.width, al->Desc.height, al->Desc.pitch,
+                         (unsigned long long)al->Size, al->Bo,
+                         al->Bo ? al->Bo->Mdl : NULL,
+                         al->Bo ? (ULONG)al->Bo->Contiguous : 0u,
+                         al->ApMdl, (unsigned long long)addr.QuadPart,
+                         InterlockedCompareExchange(&g_DisplayBlank, 0, 0),
+                         InterlockedCompareExchange(&g_QseedScaledActive, 0, 0));
+            }
+        }
         if (al->Bo != NULL) {
             ULONG waitFence = (flipFence != 0u) ? flipFence : MsmBoMaxInFlightFence(al->Bo);
             if (waitFence != 0u) {
@@ -2583,8 +3314,33 @@ VOID DispScanoutWork(VOID)
         /* If a newer flip superseded 'al' while waiting on its GPU fence, never scan out stale 'al'! */
         if (InterlockedCompareExchange(&g_FlipGen, 0, 0) != snapGen ||
             InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL) != al) {
+            if (al->Desc.width == TB710_QSEED_SRC_W && al->Desc.height == TB710_QSEED_SRC_H) {
+                InterlockedIncrement(&g_DiagSuperseded);
+                if (s_ScaledSupersededLog < 32u) {
+                    s_ScaledSupersededLog++;
+                    LogPrint("disp: DIAG SCANOUT scaled superseded al=%p gen=%ld/%ld\n",
+                             al, InterlockedCompareExchange(&g_FlipGen, 0, 0), snapGen);
+                }
+            }
             KeReleaseMutex(&g_ScanLock, FALSE);
             return;
+        }
+        /*
+         * If Windows selected the native 3200x2000 source mode again after a
+         * QSEED4 1600x1000 session, restore the boot SSPP configuration before
+         * the CPU fallback can be reached (for example while rotated, when the
+         * zero-copy path intentionally declines the frame).
+         */
+        if (al->Desc.width == (g_PostInfo.Width ? g_PostInfo.Width : TB710_FB_WIDTH) &&
+            al->Desc.height == (g_PostInfo.Height ? g_PostInfo.Height : TB710_FB_HEIGHT) &&
+            InterlockedCompareExchange(&g_QseedScaledActive, 0, 0) != 0) {
+            while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
+                KeStallExecutionProcessor(1u);
+            }
+            DispQseedRestoreNativePipesLocked();
+            InterlockedExchange(&g_DirectFlipBusy, 0);
+            g_LastDirectPa = 0ULL;
+            g_ShadowDirty = TRUE;
         }
         {
             LONGLONG holdUntil = InterlockedCompareExchange64(&g_ModeSwitchHoldUntilQpc, 0, 0);
@@ -2638,12 +3394,27 @@ VOID DispScanoutWork(VOID)
             BOOLEAN addrChanged = FALSE;
             ULONG frameBefore = 0u;
             ULONG ctlFlushBefore = 0u;
+            if (copyW == TB710_QSEED_SRC_W && copyH == TB710_QSEED_SRC_H) {
+                InterlockedIncrement(&g_DiagZcall);
+                if (s_ScaledCallLog < 32u) {
+                    s_ScaledCallLog++;
+                    LogPrint("disp: DIAG SCANOUT scaled zero-copy call al=%p copy=%ux%u pitch=%u\n",
+                             al, copyW, copyH, srcPitch);
+                }
+            }
             if (copyW > 0u && copyH > 0u &&
                 DispTryZeroCopyDirectScanout(al, srcPitch, copyW, copyH, &addrChanged, &frameBefore, &ctlFlushBefore)) {
                 DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
                 g_ScanCount++;
                 KeReleaseMutex(&g_ScanLock, FALSE);
                 return;
+            }
+            if (copyW == TB710_QSEED_SRC_W && copyH == TB710_QSEED_SRC_H) {
+                InterlockedIncrement(&g_DiagZret);
+                if (s_ScaledCallLog < 32u) {
+                    s_ScaledCallLog++;
+                    LogPrint("disp: DIAG SCANOUT scaled zero-copy returned false al=%p\n", al);
+                }
             }
         }
         src = AllocPixels(al);
@@ -2661,6 +3432,27 @@ VOID DispScanoutWork(VOID)
                 ULONG rawW = al->Desc.width ? al->Desc.width : (a740_rot_is_portrait(activeRot) ? fbH : fbW);
                 ULONG rawH = al->Desc.height ? al->Desc.height : (a740_rot_is_portrait(activeRot) ? fbW : fbH);
                 ULONG swRot = a740_rot_needs_sw_transform(activeRot, rawW, rawH, fbW, fbH);
+
+                /*
+                 * A 1600x1000 primary must only reach the panel through the
+                 * QSEED4 path.  If that path was unavailable (for example the
+                 * display was rotated, which the QSEED4 path currently
+                 * rejects), do not copy the smaller surface 1:1 into the
+                 * top-left of the 3200x2000 framebuffer.
+                 */
+                if (al->Desc.width == TB710_QSEED_SRC_W &&
+                    al->Desc.height == TB710_QSEED_SRC_H) {
+                    InterlockedIncrement(&g_DiagFallback);
+                    if (s_ScaledFallbackLog < 32u) {
+                        s_ScaledFallbackLog++;
+                        LogPrint("disp: DIAG SCANOUT 1600 fallback skipped al=%p src=%p\n", al, src);
+                    }
+                    if (tmpMdl != NULL) {
+                        GartUnmapVa(src, tmpMdl);
+                    }
+                    KeReleaseMutex(&g_ScanLock, FALSE);
+                    return;
+                }
 
                 if (swRot != 0u) {
                     copyW = rawW;
@@ -2841,6 +3633,14 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
     ULONG flipFence = (A->hAllocation != NULL && ((A740_ALLOCATION *)A->hAllocation)->Bo != NULL)
                     ? MsmBoLastFenceFast(((A740_ALLOCATION *)A->hAllocation)->Bo)
                     : 0u;
+    {
+        A740_ALLOCATION *al = (A740_ALLOCATION *)A->hAllocation;
+        if (al != NULL) {
+            InterlockedExchange(&g_FlipScaled,
+                (al->Desc.width == TB710_QSEED_SRC_W &&
+                 al->Desc.height == TB710_QSEED_SRC_H) ? 1 : 0);
+        }
+    }
     {
         LONG gen = InterlockedIncrement(&g_FlipGen);
         g_FlipAddr = A->PrimaryAddress;
@@ -4172,6 +4972,11 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                  primAl ? primAl->Desc.pitch : 0u,
                  A->Flags.PathPowerTransition, A->Flags.PathPoweredOff,
                  hasTgt0 ? 1u : 0u, hz, tgt0Rot);
+        if (primAl != NULL) {
+            InterlockedExchange(&g_FlipScaled,
+                (primAl->Desc.width == TB710_QSEED_SRC_W &&
+                 primAl->Desc.height == TB710_QSEED_SRC_H) ? 1 : 0);
+        }
     }
 
     if (hasTgt0 && Tb710LookupVtotal(hz) != 0u) {
@@ -4310,6 +5115,39 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
             }
         }
     }
+#if TB710_QSEED_ENABLE
+    /*
+     * 1600x1000 render mode: same 16:10 aspect as the 3200x2000 panel,
+     * upscaled 2x by QSEED4 in the four VIG pipes.  Keep the panel timing
+     * native (the target mode list below is unchanged).
+     */
+    if ((orientMask & A740_SRC_MODE_LANDSCAPE) != 0u &&
+        w == TB710_QSEED_PANEL_W && h == TB710_QSEED_PANEL_H &&
+        g_ScanPipeCount == TB710_QSEED_PIPE_COUNT && g_PipeSavedCfgValid) {
+        for (i = 0; i < 2; i++) {
+            D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
+            st = setIf->pfnCreateNewModeInfo(hSet, &m);
+            if (!NT_SUCCESS(st) || m == NULL) {
+                VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+                return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
+            }
+            m->Type = D3DKMDT_RMT_GRAPHICS;
+            m->Format.Graphics.PrimSurfSize.cx = TB710_QSEED_SRC_W;
+            m->Format.Graphics.PrimSurfSize.cy = TB710_QSEED_SRC_H;
+            m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
+            m->Format.Graphics.Stride = TB710_QSEED_SRC_W * 4u;
+            m->Format.Graphics.PixelFormat = kFmts[i];
+            m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
+            m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+            st = setIf->pfnAddMode(hSet, m);
+            if (!NT_SUCCESS(st) && st != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                setIf->pfnReleaseModeInfo(hSet, m);
+                VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+                return st;
+            }
+        }
+    }
+#endif
     st = VidPnIf->pfnAssignSourceModeSet(VidPn, SrcId, hSet);
     if (!NT_SUCCESS(st)) {
         VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
@@ -4437,6 +5275,9 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
                 path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED) {
                 RtlZeroMemory(&p.ContentTransformation.ScalingSupport, sizeof(p.ContentTransformation.ScalingSupport));
                 p.ContentTransformation.ScalingSupport.Identity = 1;
+#if TB710_QSEED_ENABLE
+                p.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;
+#endif
                 changed = TRUE;
             }
             if ((A->EnumPivotType != D3DKMDT_EPT_ROTATION ||
@@ -4446,6 +5287,13 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
                 RtlZeroMemory(&p.ContentTransformation.RotationSupport, sizeof(p.ContentTransformation.RotationSupport));
                 if (path->VidPnTargetId == 0u) {
                     UINT supMask = a740_rot_support_mask(hasPinnedSrc ? 1 : 0, pinnedSrcW, pinnedSrcH);
+                    /* The QSEED4 scaled path is identity-rotation only.  Do not
+                     * offer 90/180/270 while a 1600x1000 source mode is pinned. */
+                    if (hasPinnedSrc &&
+                        pinnedSrcW == TB710_QSEED_SRC_W &&
+                        pinnedSrcH == TB710_QSEED_SRC_H) {
+                        supMask &= A740_ROT_SUP_IDENTITY;
+                    }
                     p.ContentTransformation.RotationSupport.Identity  = (supMask & A740_ROT_SUP_IDENTITY) ? 1u : 0u;
                     p.ContentTransformation.RotationSupport.Rotate90  = (supMask & A740_ROT_SUP_90)       ? 1u : 0u;
                     p.ContentTransformation.RotationSupport.Rotate180 = (supMask & A740_ROT_SUP_180)      ? 1u : 0u;
@@ -4951,6 +5799,9 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
     }
 
     if (primaryAlloc != NULL) {
+        InterlockedExchange(&g_FlipScaled,
+            (primaryAlloc->Desc.width == TB710_QSEED_SRC_W &&
+             primaryAlloc->Desc.height == TB710_QSEED_SRC_H) ? 1 : 0);
         LONG mpoFlips = InterlockedIncrement(&g_MpoFlipCount);
         ULONG flipFence = (primaryAlloc->Bo != NULL) ? MsmBoLastFenceFast(primaryAlloc->Bo) : 0u;
         InterlockedIncrement(&g_FlipCount);

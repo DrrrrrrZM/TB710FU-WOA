@@ -1255,12 +1255,23 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
      * Allocate <4 GiB contiguous WC only when explicitly requested via MSM_BO_SCANOUT
      * (D3D12 primaries / scanout BOs), plus a scoped fallback ONLY for critical compositor
      * (DWM) full-panel primary sizes because D3D11/DXVK creates DWM's VkImage via Turnip
-     * vkAllocateMemory before TgCreateAllocation sets TOPAZGPU_ALLOC_F_PRIMARY. Regular
+     * vkAllocateMemory before TgCreateAllocation sets TOPAZGPU_ALLOC_F_PRIMARY. The
+     * 1600x1000 QSEED source primary needs the same <4 GiB contiguous backing so the
+     * DPU's 32-bit SRC0_ADDR can scan it zero-copy. Regular
      * app/game ~25 MB buffers always get fast cached-coherent scattered pages. */
     BOOLEAN wantContig = (BOOLEAN)(((A->flags & MSM_BO_SCANOUT) != 0u) ||
         (isCritical &&
-         alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
-         alignedSize <= ROUND_TO_PAGES(3200u * 2000u * 4u)));
+         ((alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
+           alignedSize <= ROUND_TO_PAGES(3200u * 2000u * 4u)) ||
+          alignedSize == ROUND_TO_PAGES(1600u * 1000u * 4u))));
+    if (alignedSize == ROUND_TO_PAGES(1600u * 1000u * 4u)) {
+        static ULONG s_1600Logs = 0u;
+        if (++s_1600Logs <= 8u) {
+            LogPrint("msm: GEM_NEW 1600x1000 size=%llu crit=%u wantContig=%u flags=0x%x\n",
+                     (unsigned long long)alignedSize, isCritical ? 1u : 0u,
+                     wantContig ? 1u : 0u, A->flags);
+        }
+    }
     if (wantContig) {
         mdl = TgAllocContiguousMdl(alignedSize, &kva);
         if (mdl != NULL) {
