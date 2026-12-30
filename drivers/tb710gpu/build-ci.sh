@@ -3,6 +3,8 @@ set -euo pipefail
 
 # CI build for the TB710FU Adreno750 KMD.
 # Requires ADRENO_WDK_WIN, ADRENO_WDK_VER and ADRENO_LLVM_DIR.
+# Keep MSYS2 from rewriting MSVC-style switch arguments (e.g. /NOLOGO) into paths.
+export MSYS2_ARG_CONV_EXCL='*'
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 WDK_WIN="${ADRENO_WDK_WIN:?ADRENO_WDK_WIN is required}"
 WDK_VER="${ADRENO_WDK_VER:?ADRENO_WDK_VER is required}"
