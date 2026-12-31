@@ -1,0 +1,139 @@
+name: Build Adreno750 KMD
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-kmd.yml'
+      - 'drivers/tb710gpu/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      ADRENO_WDK_WIN: 'C:/wdk/c'
+      ADRENO_WDK_VER: '10.0.26100.0'
+      ADRENO_SDK_SHARED_WIN: 'C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared'
+      ADRENO_LLVM_DIR: 'C:/llvm-mingw/llvm-mingw-20261117-ucrt-x86_64'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache WDK 10.0.26100.0 ARM64
+        id: wdk-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\wdk
+          key: wdk-arm64-10.0.26100.6584
+
+      - name: Download WDK 10.0.26100.0 ARM64
+        if: steps.wdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'wdk-arm64.nupkg.zip'
+          curl.exe -L --fail --retry 3 --retry-delay 5 -o $zip 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.arm64/10.0.26100.6584/microsoft.windows.wdk.arm64.10.0.26100.6584.nupkg'
+          if ($LASTEXITCODE -ne 0) { throw "WDK download failed: $LASTEXITCODE" }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($hash -ne 'E705B2A63EAB891DEF8F98087666F93E8F21DA8E3B5DEF81A624B83FEF5BDAE9') {
+            throw "WDK package SHA256 mismatch: $hash"
+          }
+          New-Item -ItemType Directory -Force -Path 'C:\wdk' | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath 'C:\wdk' -Force
+
+      - name: Verify WDK 10.0.26100.0 ARM64
+        shell: pwsh
+        run: |
+          $kits = $env:ADRENO_WDK_WIN
+          $ver = $env:ADRENO_WDK_VER
+          $required = @(
+            "$kits/Include/$ver/km",
+            "$kits/Include/$ver/shared",
+            "$kits/Include/$ver/km/crt",
+            "$kits/Lib/$ver/km/arm64/ntoskrnl.lib",
+            "$kits/Lib/$ver/km/arm64/hal.lib",
+            "$kits/Lib/$ver/km/arm64/displib.lib",
+            "$kits/Lib/$ver/km/arm64/libcntpr.lib",
+            "$kits/Lib/$ver/km/arm64/bufferoverflowfastfailk.lib",
+            "$env:ADRENO_SDK_SHARED_WIN/specstrings.h"
+          )
+          $missing = @()
+          foreach ($p in $required) {
+            if (-not (Test-Path -LiteralPath $p)) { $missing += $p }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Host 'Missing WDK paths:'
+            $missing | ForEach-Object { Write-Host "  $_" }
+            Get-ChildItem "$kits/Include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  Include/$($_.Name)" }
+            Get-ChildItem "$kits/Lib" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  Lib/$($_.Name)" }
+            throw "WDK $ver (ARM64) package is incomplete"
+          }
+          Write-Host "WDK $ver ARM64 found"
+
+      - name: Cache llvm-mingw 20261117
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm-mingw
+          key: llvm-mingw-20261117-ucrt-x86_64
+
+      - name: Download llvm-mingw 20261117
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          curl.exe -L --fail --retry 3 --retry-delay 5 -o $zip 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-x86_64.zip'
+          if ($LASTEXITCODE -ne 0) { throw "llvm-mingw download failed: $LASTEXITCODE" }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($hash -ne '4D002E330A0F703625AA5CCBC37E96F8F824413E163BFC7336774AABD2C3A412') {
+            throw "llvm-mingw SHA256 mismatch: $hash"
+          }
+          New-Item -ItemType Directory -Force -Path 'C:\llvm-mingw' | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath 'C:\llvm-mingw' -Force
+
+      - name: Build Adreno750.sys
+        shell: pwsh
+        run: |
+          & 'C:\msys64\usr\bin\bash.exe' -lc 'cd "$(cygpath -u "$GITHUB_WORKSPACE")" && bash drivers/tb710gpu/build-ci.sh' 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify output
+        shell: pwsh
+        run: |
+          $sys = 'drivers/tb710gpu/out/Adreno750.sys'
+          if (-not (Test-Path -LiteralPath $sys)) { throw 'Adreno750.sys was not produced' }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $sys))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $mach = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          $sub = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+          $dllc = [BitConverter]::ToUInt16($bytes, $pe + 24 + 70)
+          $sha = (Get-FileHash -LiteralPath $sys -Algorithm SHA256).Hash
+          $line = "PE mach=0x{0:x4} sub={1} dllc=0x{2:x4} size={3} sha256={4}" -f $mach, $sub, $dllc, $bytes.Length, $sha
+          Write-Host $line
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Adreno750.sys'
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ''
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '```text'
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '```'
+          if ($mach -ne 0xAA64 -or $sub -ne 1 -or $dllc -ne 0x01E0) { throw "Unexpected PE header: $line" }
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Upload Adreno750.sys
+        uses: actions/upload-artifact@v4
+        with:
+          name: Adreno750-sys-${{ github.run_number }}
+          path: |
+            drivers/tb710gpu/out/Adreno750.sys
+            drivers/tb710gpu/out/Adreno750.map
+          if-no-files-found: error
