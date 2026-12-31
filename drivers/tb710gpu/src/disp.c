@@ -1973,6 +1973,18 @@ UINT DispGetRefreshHz(VOID)
     return (hz >= 24 && hz <= 240) ? (UINT)hz : 120u;
 }
 
+D3DDDI_ROTATION DispGetSourceRotation(UINT SrcId)
+{
+    ULONG norm;
+
+    UNREFERENCED_PARAMETER(SrcId);
+    norm = a740_rot_normalize((ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0));
+    if (norm >= 1u && norm <= 4u) {
+        return (D3DDDI_ROTATION)norm;
+    }
+    return D3DDDI_ROTATION_IDENTITY;
+}
+
 VOID DispVsyncEnable(BOOLEAN Enable)
 {
     KIRQL irql;
