@@ -71,13 +71,13 @@ jobs:
           $out = 'drivers/tb710wlrst/out'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           $clang = Join-Path $env:LLVM_DIR 'bin/clang.exe'
-          $lld   = Join-Path $env:LLVM_DIR 'bin/lld-link.exe'
+          $lld   = Join-Path $env:LLVM_DIR 'bin/ld.lld.exe'
           & $clang --target=aarch64-pc-windows-msvc -std=c11 -O2 -Wall -Wextra -Werror `
             -ffreestanding -fno-stack-protector -fno-exceptions `
             -mno-outline-atomics -mgeneral-regs-only `
             -c drivers/tb710wlrst/tb710wlrst.c -o "$out/tb710wlrst.obj"
           if ($LASTEXITCODE -ne 0) { throw "clang failed: $LASTEXITCODE" }
-          & $lld /DRIVER:WDM /SUBSYSTEM:NATIVE,10.0 /ENTRY:DriverEntry /NODEFAULTLIB `
+          & $lld -flavor link /DRIVER:WDM /SUBSYSTEM:NATIVE,10.0 /ENTRY:DriverEntry /NODEFAULTLIB `
             /MACHINE:ARM64 /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF `
             /OUT:"$out/tb710wlrst.sys" "$out/tb710wlrst.obj" `
             "$env:WDK_DIR/Lib/$env:WDK_VER/km/arm64/ntoskrnl.lib"

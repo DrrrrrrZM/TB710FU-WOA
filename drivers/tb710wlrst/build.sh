@@ -15,7 +15,7 @@ mkdir -p "$OUT"
   -mno-outline-atomics -mgeneral-regs-only \
   -c "$DIR/tb710wlrst.c" -o "$OUT/tb710wlrst.obj"
 
-"$LLVM/bin/lld-link.exe" \
+"$LLVM/bin/ld.lld.exe" -flavor link \
   /DRIVER:WDM /SUBSYSTEM:NATIVE,10.0 /ENTRY:DriverEntry /NODEFAULTLIB \
   /MACHINE:ARM64 /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF \
   /OUT:"$OUT/tb710wlrst.sys" "$OUT/tb710wlrst.obj" \
